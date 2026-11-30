@@ -186,6 +186,7 @@ func (s *Server) handle(ctx context.Context, conn *jsonrpc.Conn, req *jsonrpc.Re
 		if err := s.docs.change(p.TextDocument, p.ContentChanges); err != nil {
 			return nil, err
 		}
+		s.eng.Edited()
 		s.schedule(p.TextDocument.URI)
 		return nil, nil
 	case "textDocument/didClose":
@@ -500,6 +501,8 @@ func (s *Server) initialized(ctx context.Context) {
 	if !s.watchFiles {
 		return
 	}
+	// The events keep the parses of the files on disk current.
+	s.eng.Warm()
 	go func() {
 		params := protocol.RegistrationParams{Registrations: []protocol.Registration{{
 			ID:     "kcls-watch",

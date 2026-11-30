@@ -20,15 +20,47 @@ type Texts interface {
 	OpenText(path string) (string, bool)
 }
 
+// SearchTexts is implemented by a Files that gives a file's text without
+// parsing it, which searches read, with its parse if it has one.
+type SearchTexts interface {
+	// Text returns the text of the file at path: the client's if it
+	// opened the file, else the file on disk.
+	Text(path string) (Text, bool)
+}
+
+// Text is a file's text, for a search.
+type Text struct {
+	Text string
+	Open bool           // the client's
+	File *features.File // the parse of Text, if the Files has one
+}
+
+// has reports whether the text has one of words, not as part of a longer
+// identifier.
+func (t Text) has(words []string) bool {
+	if t.File == nil {
+		return containsWord(t.Text, words)
+	}
+	ws := t.File.Names().Words
+	for _, w := range words {
+		if _, ok := slices.BinarySearch(ws, w); ok {
+			return true
+		}
+	}
+	return false
+}
+
 // Scope is a module's analysis and those of its own files a search
 // found the words in.
 type Scope = features.Scope
 
 // Search returns, for each module that can refer to the declarations in
 // the file at from, the module's own Kotlin files that contain one of
-// words as a whole word, with the module's analysis: from's module and
-// the modules that depend on it. An empty from searches every module.
+// words as a whole word, with an analysis of the module that has their
+// facts (module.analyzeFor): from's module and the modules that depend
+// on it. An empty from searches every module.
 func (e *Engine) Search(ctx context.Context, words []string, from string) ([]Scope, error) {
+	e.refreshLater()
 	mods, err := e.searchModules(ctx, from)
 	if err != nil {
 		return nil, err
@@ -41,13 +73,13 @@ func (e *Engine) Search(ctx context.Context, words []string, from string) ([]Sco
 	var cands []cand
 	for _, m := range mods {
 		c := cand{m: m}
-		for _, p := range m.sources()[m.pm] {
+		for _, p := range m.ownSources() {
 			if !strings.HasSuffix(p, ".kt") {
 				continue
 			}
-			text, open, ok := e.text(p)
-			c.open = c.open || open
-			if ok && containsWord(text, words) {
+			t, ok := e.text(p)
+			c.open = c.open || t.Open
+			if ok && t.has(words) {
 				c.paths = append(c.paths, p)
 			}
 		}
@@ -63,7 +95,7 @@ func (e *Engine) Search(ctx context.Context, words []string, from string) ([]Sco
 		wg.Go(func() {
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			a, err := c.m.analyze(ctx, c.paths[0])
+			a, err := c.m.analyzeFor(ctx, c.paths)
 			if err != nil {
 				errs[i] = err
 				return
@@ -85,6 +117,7 @@ func (e *Engine) Search(ctx context.Context, words []string, from string) ([]Sco
 		}
 	}
 	e.keepSearched(searched)
+	e.completeSearched()
 	var out []Scope
 	for i, s := range scopes {
 		if errs[i] != nil {
@@ -179,6 +212,84 @@ func (e *Engine) freeLater() {
 	})
 }
 
+// kept reports whether searches keep the module's analyses.
+func (e *Engine) kept(m *module) bool {
+	e.searchMu.Lock()
+	defer e.searchMu.Unlock()
+	return slices.Contains(e.searched, m)
+}
+
+// completeSearched analyzes whole, in the background, the kept modules
+// whose search analysis checked only some of their files, so that a
+// search for another name needs no analysis.
+func (e *Engine) completeSearched() {
+	go e.analyzeKept(e.ctx, (*module).hasSearch)
+}
+
+// refreshDelay is how long after the last source change or request the
+// kept modules' analyses are brought up to date.
+const refreshDelay = 2 * time.Second
+
+// refreshLater brings the kept modules' analyses up to date
+// (refreshSearched) refreshDelay after the last call, which a source
+// change or a request makes; it stops a refresh under way, which would
+// compete with the request. A search after an edit then usually finds a
+// current analysis.
+func (e *Engine) refreshLater() {
+	e.searchMu.Lock()
+	defer e.searchMu.Unlock()
+	if e.refreshStop != nil {
+		e.refreshStop()
+		e.refreshStop = nil
+	}
+	if e.refreshTimer != nil {
+		e.refreshTimer.Reset(refreshDelay)
+		return
+	}
+	e.refreshTimer = time.AfterFunc(refreshDelay, e.refreshSearched)
+}
+
+// refreshSearched brings the analyses of the kept modules up to date, one
+// at a time, until the next request.
+func (e *Engine) refreshSearched() {
+	e.searchMu.Lock()
+	if e.ctx.Err() != nil {
+		e.searchMu.Unlock()
+		return
+	}
+	ctx, stop := context.WithCancel(e.ctx)
+	e.refreshStop = stop
+	e.searchMu.Unlock()
+	defer stop()
+	e.analyzeKept(ctx, nil)
+}
+
+// analyzeKept analyzes the kept modules for which want is true, all if
+// it is nil, one at a time, most recently searched first: a module whose
+// analysis is current isn't analyzed again.
+func (e *Engine) analyzeKept(ctx context.Context, want func(*module) bool) {
+	e.keptMu.Lock()
+	defer e.keptMu.Unlock()
+	e.searchMu.Lock()
+	ms := slices.Clone(e.searched)
+	e.searchMu.Unlock()
+	for _, m := range ms {
+		if ctx.Err() != nil {
+			return
+		}
+		if !e.kept(m) || want != nil && !want(m) {
+			continue
+		}
+		p := m.firstSource()
+		if p == "" {
+			continue
+		}
+		if _, err := m.analyze(ctx, p); err != nil && ctx.Err() == nil {
+			e.logf("engine: analysis of kept %s: %v", m.pm.ID, err)
+		}
+	}
+}
+
 // hasOpen reports whether the client opened one of the module's own
 // files.
 func (e *Engine) hasOpen(m *module) bool {
@@ -186,7 +297,7 @@ func (e *Engine) hasOpen(m *module) bool {
 	if !ok {
 		return false
 	}
-	for _, p := range m.sources()[m.pm] {
+	for _, p := range m.ownSources() {
 		if _, ok := t.OpenText(p); ok {
 			return true
 		}
@@ -194,20 +305,22 @@ func (e *Engine) hasOpen(m *module) bool {
 	return false
 }
 
-// text returns the text of the file at path, and whether it is the
-// client's: the text of the document if the client opened it, else the
-// file on disk. It isn't kept, so that searches don't hold every file's.
-func (e *Engine) text(path string) (text string, open, ok bool) {
+// text returns the text of the file at path: the text of the document
+// if the client opened it, else the file on disk.
+func (e *Engine) text(path string) (Text, bool) {
+	if t, ok := e.opts.Files.(SearchTexts); ok {
+		return t.Text(path)
+	}
 	if t, ok := e.opts.Files.(Texts); ok {
 		if s, ok := t.OpenText(path); ok {
-			return s, true, true
+			return Text{Text: s, Open: true}, true
 		}
 	}
 	b, err := os.ReadFile(path)
 	if err != nil {
-		return "", false, false
+		return Text{}, false
 	}
-	return string(b), false, true
+	return Text{Text: string(b)}, true
 }
 
 // containsWord reports whether text has one of words, not as part of a

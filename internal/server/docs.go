@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/barteo/kotlin-lsp-go/internal/engine"
 	"github.com/barteo/kotlin-lsp-go/internal/features"
 	"github.com/barteo/kotlin-lsp-go/internal/protocol"
 )
@@ -40,7 +41,8 @@ func newDocStore(enc string) *docStore {
 	return &docStore{enc: enc, docs: map[protocol.DocumentURI]*document{}}
 }
 
-// open records a document the client opened.
+// open records a document the client opened. A document read from disk
+// with the same text keeps its parse, and so the analyses of it.
 func (s *docStore) open(item protocol.TextDocumentItem) error {
 	uri := canonicalURI(item.URI)
 	path, err := uriPath(uri)
@@ -49,7 +51,11 @@ func (s *docStore) open(item protocol.TextDocumentItem) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.docs[uri] = &document{uri: item.URI, path: path, open: true, version: item.Version, text: item.Text}
+	d := &document{uri: item.URI, path: path, open: true, version: item.Version, text: item.Text}
+	if old := s.docs[uri]; old != nil && !old.open && old.text == item.Text && old.uri == item.URI {
+		d.parsed = old.parsed
+	}
+	s.docs[uri] = d
 	return nil
 }
 
@@ -79,11 +85,34 @@ func (s *docStore) change(id protocol.VersionedTextDocumentIdentifier, changes [
 }
 
 // close forgets an open document; the file on disk is read for later
-// requests.
+// requests. If the file has the document's text, its parse is kept, and
+// so the analyses of it.
 func (s *docStore) close(uri protocol.DocumentURI) {
+	key := canonicalURI(uri)
+	s.mu.Lock()
+	d := s.docs[key]
+	s.mu.Unlock()
+	if d == nil || !d.open {
+		return
+	}
+	var disk *document
+	if fi, err := os.Stat(d.path); err == nil {
+		if b, err := os.ReadFile(d.path); err == nil && string(b) == d.text {
+			s.mu.Lock()
+			disk = &document{uri: d.uri, path: d.path, text: d.text, modTime: fi.ModTime(), size: fi.Size(), parsed: d.parsed}
+			s.mu.Unlock()
+		}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	delete(s.docs, canonicalURI(uri))
+	if s.docs[key] != d {
+		return // opened again meanwhile
+	}
+	if disk != nil {
+		s.docs[key] = disk
+	} else {
+		delete(s.docs, key)
+	}
 }
 
 // invalidate drops a document read from disk, after the file changed.
@@ -133,6 +162,26 @@ func (s *docStore) File(path string) (*features.File, error) {
 	return f, err
 }
 
+// Text returns the text of the file at path, for the engine's searches:
+// the client's if it opened the file, else the file on disk, which is
+// kept but not parsed; with its parse if there is one.
+func (s *docStore) Text(path string) (engine.Text, bool) {
+	uri := pathURI(path)
+	key := canonicalURI(uri)
+	s.mu.Lock()
+	d := s.docs[key]
+	s.mu.Unlock()
+	if d == nil || !d.open {
+		var err error
+		if d, err = s.load(uri, key, d); err != nil {
+			return engine.Text{}, false
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return engine.Text{Text: d.text, Open: d.open, File: d.parsed}, true
+}
+
 // OpenText returns the text of the document at path if the client
 // opened it, for the engine's searches.
 func (s *docStore) OpenText(path string) (string, bool) {
@@ -158,7 +207,9 @@ func (s *docStore) openDocs() []protocol.DocumentURI {
 }
 
 // load reads the file of uri from disk, unless old is up to date; key
-// is uri's canonical form.
+// is uri's canonical form. A file read again with the same text keeps
+// its parse, and concurrent reads of an unchanged file return one
+// document.
 func (s *docStore) load(uri, key protocol.DocumentURI, old *document) (*document, error) {
 	path, err := uriPath(key)
 	if err != nil {
@@ -178,9 +229,17 @@ func (s *docStore) load(uri, key protocol.DocumentURI, old *document) (*document
 	d := &document{uri: uri, path: path, text: string(b), modTime: fi.ModTime(), size: fi.Size()}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if cur := s.docs[key]; cur != nil && cur.open {
+	cur := s.docs[key]
+	switch {
+	case cur != nil && cur.open:
 		// Opened meanwhile: the client's text wins.
 		return cur, nil
+	case cur != nil && cur != old && cur.modTime.Equal(d.modTime) && cur.size == d.size:
+		// Read meanwhile.
+		return cur, nil
+	}
+	if old != nil && old.text == d.text && old.uri == d.uri {
+		d.parsed = old.parsed
 	}
 	s.docs[key] = d
 	return d, nil

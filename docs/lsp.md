@@ -89,13 +89,11 @@ How the server behaves:
   the errors.
 - **References and rename** look in the modules that can see the
   declaration: its own and those that depend on it. Only the files that
-  contain its name as a word are read, and their modules analyzed. A
+  contain its name as a word are checked. A
   private declaration, one in a private class, and a local are looked
   for in their own file only, and the overrides of a member are looked
   for only if it can be overridden: not in an object, a companion object
-  or a final class. Of the modules a search analyzed that have no open
-  document, only the two most recent keep their analysis, and the
-  memory of the others is returned to the system. A
+  or a final class. A
   reference counts if it resolves to the same declaration, so a
   same-named declaration in another module or class isn't one. A class's
   references include its constructor calls, type references and
@@ -103,6 +101,42 @@ How the server behaves:
   the members it overrides and those that override it, and a new name
   that is a keyword is quoted in backticks. Library declarations can't
   be renamed.
+
+  How a search is fast:
+  - **Search analyses.** A module with a current analysis, or in which
+    more than half of the files contain the name, is analyzed whole, and
+    the next request reuses its analysis. Otherwise its *search analysis*
+    checks only the files with the name, with warnings off. Of the
+    module's other files and those of the modules it depends on, it
+    declares only those the checked files can reach, and leaves out the
+    rest: a checked file reaches the files that declare a word of its
+    text at top level, a declared file those that declare a word of its
+    text outside the block bodies kc leaves out of a declared file
+    (non-inline bodies of functions, property accessors, class
+    initializers and secondary constructors, but those that start with a
+    `contract`), and every file with a top-level `operator fun` is
+    reached, as `a += b`, `a[i]` and `by lazy` use one without naming it.
+    This is sound because Kotlin resolves only the names written in the
+    file that uses them. A module keeps its last search analysis for a
+    later search whose files it checked; the next one also checks those.
+  - **Kept modules.** Of the modules a search analyzed that have no open
+    document, the two most recent (`KeepSearched`) keep their analyses,
+    and the memory of the others is returned to the system 5 s later. A
+    kept module whose search analysis checked only some files is
+    analyzed whole in the background, so that a search for another name
+    needs no analysis, and the kept modules are analyzed again 2 s after
+    the last source change or request, one at a time, so that a search
+    after an edit usually finds a current analysis.
+  - **Start-up.** When the client watches files, kcls reads and parses
+    every Kotlin and Java source in the background, on half the
+    processors, then analyzes and keeps the two modules with the most
+    dependencies, which most searches look in. The first search then
+    usually needs no analysis.
+  - **Parses kept.** Analyses are of parsed files, so a file parsed
+    again with the same text would throw them away: a document opened
+    or closed with the text of the file on disk keeps the parse read
+    from disk, and so does a file whose modification time changed but
+    not its text.
 - **Implementations** of a class are its subclasses in the sources,
   direct or not; of a member, the members that override it.
   **Hierarchies**: incoming calls group the calls by the function,
