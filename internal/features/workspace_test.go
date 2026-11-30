@@ -20,7 +20,7 @@ type oneModule struct {
 	files []*File
 }
 
-func (m oneModule) Search(ctx context.Context, words []string, from string) ([]Scope, error) {
+func (m oneModule) Search(ctx context.Context, words []string, from string, visit func(Scope) error) error {
 	sc := Scope{Analysis: m.a}
 	for _, f := range m.files {
 		for _, w := range words {
@@ -30,7 +30,7 @@ func (m oneModule) Search(ctx context.Context, words []string, from string) ([]S
 			}
 		}
 	}
-	return []Scope{sc}, nil
+	return visit(sc)
 }
 
 // TestWorkspaceGolden analyzes each testdata/workspace/<dir> as a module
@@ -194,9 +194,9 @@ type countingSearcher struct {
 	searches [][]string
 }
 
-func (c *countingSearcher) Search(ctx context.Context, words []string, from string) ([]Scope, error) {
+func (c *countingSearcher) Search(ctx context.Context, words []string, from string, visit func(Scope) error) error {
 	c.searches = append(c.searches, words)
-	return c.Searcher.Search(ctx, words, from)
+	return c.Searcher.Search(ctx, words, from, visit)
 }
 
 // TestReferencesScope checks that the references, rename and

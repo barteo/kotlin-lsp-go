@@ -18,10 +18,14 @@ import (
 // Searcher finds the files of the workspace that may refer to a
 // declaration, and their analyses.
 type Searcher interface {
-	// Search returns, for each module that can see the declarations of
-	// the file at from (every module if from is empty), its analysis and
-	// its own files that contain one of words.
-	Search(ctx context.Context, words []string, from string) ([]Scope, error)
+	// Search calls visit, for each module that can see the declarations
+	// of the file at from (every module if from is empty), with its
+	// analysis and its own files that contain one of words. It calls
+	// visit one scope at a time, in no set order, and may release a
+	// module's analysis once visit returns: visit keeps of it only what
+	// it needs. Search stops at the first error visit returns, and
+	// returns it.
+	Search(ctx context.Context, words []string, from string, visit func(Scope) error) error
 }
 
 // Scope is a module's analysis and some of its own files.
@@ -46,13 +50,11 @@ func find(ctx context.Context, s Searcher, a *Analysis, f *File, k Key) ([]Occur
 		}
 		return Occurrences(a, f, k), nil
 	}
-	scopes, err := s.Search(ctx, []string{k.Name}, k.Path)
-	if err != nil {
-		return nil, err
-	}
+	// An Occurrence keeps its file and node, not the analysis, which
+	// the search may then release.
 	seen := map[[2]any]bool{}
 	var out []Occurrence
-	for _, sc := range scopes {
+	err := s.Search(ctx, []string{k.Name}, k.Path, func(sc Scope) error {
 		for _, sf := range sc.Files {
 			for _, o := range Occurrences(sc.Analysis, sf, k) {
 				id := [2]any{sf.Snapshot.Path(), o.Node.Range().Start}
@@ -62,6 +64,10 @@ func find(ctx context.Context, s Searcher, a *Analysis, f *File, k Key) ([]Occur
 				}
 			}
 		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	sortOccurrences(out)
 	return out, nil
@@ -439,27 +445,25 @@ func Implementations(ctx context.Context, s Searcher, a *Analysis, f *File, pos 
 }
 
 // classDecls calls fn with each class, interface and object declared in
-// the scopes' files, and its symbol.
-func classDecls(scopes []Scope, fn func(d decl, sym analysis.Symbol)) {
-	for _, sc := range scopes {
-		for _, sf := range sc.Files {
-			psi.WalkNodes(sf.Snapshot.RootNode(), func(n psi.NodeRef) bool {
-				switch n.NumericKind() {
-				case psi.KindCLASS, psi.KindOBJECT_DECLARATION:
-				case psi.KindIMPORT_LIST, psi.KindPACKAGE_DIRECTIVE:
-					return false
-				default:
-					return true
-				}
-				fa, ok := sc.Analysis.Result.Fact(analysis.ElementID{Snapshot: sf.Snapshot.ID(), Node: n.ID()})
-				if ok && fa.Symbol != 0 {
-					if sym, ok := sc.Analysis.Result.Symbol(fa.Symbol); ok && sym.Kind == "class" {
-						fn(decl{sc.Analysis, sf, n}, sym)
-					}
-				}
+// the scope's files, and its symbol.
+func classDecls(sc Scope, fn func(d decl, sym analysis.Symbol)) {
+	for _, sf := range sc.Files {
+		psi.WalkNodes(sf.Snapshot.RootNode(), func(n psi.NodeRef) bool {
+			switch n.NumericKind() {
+			case psi.KindCLASS, psi.KindOBJECT_DECLARATION:
+			case psi.KindIMPORT_LIST, psi.KindPACKAGE_DIRECTIVE:
+				return false
+			default:
 				return true
-			})
-		}
+			}
+			fa, ok := sc.Analysis.Result.Fact(analysis.ElementID{Snapshot: sf.Snapshot.ID(), Node: n.ID()})
+			if ok && fa.Symbol != 0 {
+				if sym, ok := sc.Analysis.Result.Symbol(fa.Symbol); ok && sym.Kind == "class" {
+					fn(decl{sc.Analysis, sf, n}, sym)
+				}
+			}
+			return true
+		})
 	}
 }
 
@@ -477,25 +481,30 @@ func subclasses(ctx context.Context, s Searcher, k Key, direct bool) ([]decl, er
 		for _, n := range names {
 			searched[n] = true
 		}
-		scopes, err := s.Search(ctx, names, k.Path)
+		var next []string
+		// A decl keeps its analysis: the search's caller holds those of
+		// the modules with a subclass, usually few, not all it searched.
+		err := s.Search(ctx, names, k.Path, func(sc Scope) error {
+			classDecls(sc, func(d decl, sym analysis.Symbol) {
+				id := [2]any{d.f.Snapshot.Path(), d.n.Range().Start}
+				if seen[id] || !slices.Contains(sym.Supertypes, k.FQ) || sym.QualifiedName == k.FQ {
+					return
+				}
+				if direct && !slices.Contains(directSupertypes(d), k.FQ) {
+					return
+				}
+				seen[id] = true
+				out = append(out, d)
+				if name := d.n.Name(); name != "" && !searched[name] && !direct && !slices.Contains(next, name) {
+					next = append(next, name)
+				}
+			})
+			return nil
+		})
 		if err != nil {
 			return nil, err
 		}
-		names = nil
-		classDecls(scopes, func(d decl, sym analysis.Symbol) {
-			id := [2]any{d.f.Snapshot.Path(), d.n.Range().Start}
-			if seen[id] || !slices.Contains(sym.Supertypes, k.FQ) || sym.QualifiedName == k.FQ {
-				return
-			}
-			if direct && !slices.Contains(directSupertypes(d), k.FQ) {
-				return
-			}
-			seen[id] = true
-			out = append(out, d)
-			if name := d.n.Name(); name != "" && !searched[name] && !direct {
-				names = append(names, name)
-			}
-		})
+		names = next
 	}
 	slices.SortFunc(out, func(a, b decl) int {
 		return cmp.Or(strings.Compare(a.f.Snapshot.Path(), b.f.Snapshot.Path()), a.n.Range().Start-b.n.Range().Start)

@@ -54,16 +54,23 @@ func (t Text) has(words []string) bool {
 // found the words in.
 type Scope = features.Scope
 
-// Search returns, for each module that can refer to the declarations in
-// the file at from, the module's own Kotlin files that contain one of
-// words as a whole word, with an analysis of the module that has their
-// facts (module.analyzeFor): from's module and the modules that depend
-// on it. An empty from searches every module.
-func (e *Engine) Search(ctx context.Context, words []string, from string) ([]Scope, error) {
+// Search calls visit, for each module that can refer to the declarations
+// in the file at from, with the module's own Kotlin files that contain
+// one of words as a whole word and an analysis of the module that has
+// their facts (module.analyzeFor): from's module and the modules that
+// depend on it. An empty from searches every module. It calls visit one
+// scope at a time, as each module's analysis is ready, in no set order;
+// it stops at the first error visit returns, and returns it.
+//
+// Of the modules analyzed, it keeps the analyses of the KeepSearched
+// first and of those with an open document (keepSearched); it releases
+// those of the others as soon as visit returns, so that a search across
+// the workspace doesn't hold every module's analysis at once.
+func (e *Engine) Search(ctx context.Context, words []string, from string, visit func(Scope) error) error {
 	e.refreshLater()
 	mods, err := e.searchModules(ctx, from)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	type cand struct {
 		m     *module
@@ -87,49 +94,68 @@ func (e *Engine) Search(ctx context.Context, words []string, from string) ([]Sco
 			cands = append(cands, c)
 		}
 	}
-	scopes := make([]Scope, len(cands))
-	errs := make([]error, len(cands))
-	sem := make(chan struct{}, 4)
-	var wg sync.WaitGroup
-	for i, c := range cands {
-		wg.Go(func() {
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			a, err := c.m.analyzeFor(ctx, c.paths)
-			if err != nil {
-				errs[i] = err
-				return
-			}
-			s := Scope{Analysis: a}
-			for _, p := range c.paths {
-				if f := a.File(p); f != nil {
-					s.Files = append(s.Files, f)
-				}
-			}
-			scopes[i] = s
-		})
-	}
-	wg.Wait()
+	// The modules to keep, known before any is analyzed: the first
+	// KeepSearched of those without an open document.
 	var searched []*module
 	for _, c := range cands {
 		if !c.open {
 			searched = append(searched, c.m)
 		}
 	}
-	e.keepSearched(searched)
-	e.completeSearched()
-	var out []Scope
-	for i, s := range scopes {
-		if errs[i] != nil {
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
+	keep := searched[:min(max(e.opts.KeepSearched, 0), len(searched))]
+
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var (
+		mu       sync.Mutex // serializes visit; guards visitErr and released
+		visitErr error
+		released bool
+	)
+	sem := make(chan struct{}, 4)
+	var wg sync.WaitGroup
+	for _, c := range cands {
+		wg.Go(func() {
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			var s *Scope
+			if ctx.Err() == nil {
+				a, err := c.m.analyzeFor(ctx, c.paths)
+				if err != nil {
+					if ctx.Err() == nil {
+						e.logf("engine: search in %s: %v", c.m.pm.ID, err)
+					}
+				} else {
+					s = &Scope{Analysis: a}
+					for _, p := range c.paths {
+						if f := a.File(p); f != nil {
+							s.Files = append(s.Files, f)
+						}
+					}
+				}
 			}
-			e.logf("engine: search in %s: %v", cands[i].m.pm.ID, errs[i])
-			continue
-		}
-		out = append(out, s)
+			mu.Lock()
+			defer mu.Unlock()
+			if s != nil && visitErr == nil && ctx.Err() == nil {
+				if err := visit(*s); err != nil {
+					visitErr = err
+					cancel()
+				}
+			}
+			// The caller has taken what it needs of the analysis: that of
+			// a module that isn't kept is released at once, before the
+			// next visit.
+			if !slices.Contains(keep, c.m) && !e.hasOpen(c.m) && c.m.release() {
+				released = true
+			}
+		})
 	}
-	return out, nil
+	wg.Wait()
+	e.keepSearched(searched, released)
+	e.completeSearched()
+	if visitErr != nil {
+		return visitErr
+	}
+	return ctx.Err()
 }
 
 // searchModules returns from's module and the modules that depend on it,
@@ -166,8 +192,10 @@ func (e *Engine) searchModules(ctx context.Context, from string) ([]*module, err
 // keepSearched releases the analyses of the modules searches analyzed,
 // but those of the KeepSearched most recent and of the modules with an
 // open document, so that a search across the workspace doesn't keep it
-// all in memory. ms are the modules a search just analyzed.
-func (e *Engine) keepSearched(ms []*module) {
+// all in memory. ms are the modules a search just analyzed; released
+// reports whether the search already released some, whose memory is
+// returned to the system with that of the others (freeLater).
+func (e *Engine) keepSearched(ms []*module, released bool) {
 	keep := max(e.opts.KeepSearched, 0)
 	e.searchMu.Lock()
 	for _, m := range ms {
@@ -180,7 +208,6 @@ func (e *Engine) keepSearched(ms []*module) {
 		e.searched = slices.Clip(e.searched[:keep])
 	}
 	e.searchMu.Unlock()
-	released := false
 	for _, m := range drop {
 		if !e.hasOpen(m) && m.release() {
 			released = true

@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -35,6 +36,16 @@ func searchWorkspace(t *testing.T) string {
 	return root
 }
 
+// searchAll returns the scopes of a search.
+func searchAll(ctx context.Context, e *Engine, words []string, from string) ([]Scope, error) {
+	var out []Scope
+	err := e.Search(ctx, words, from, func(s Scope) error {
+		out = append(out, s)
+		return nil
+	})
+	return out, err
+}
+
 // scopeOf returns the scope of the module named.
 func scopeOf(t *testing.T, scopes []Scope, module string) Scope {
 	t.Helper()
@@ -65,7 +76,7 @@ func TestSearchReach(t *testing.T) {
 	root := searchWorkspace(t)
 	e := newEngine(t, root)
 	ctx := context.Background()
-	scopes, err := e.Search(ctx, []string{"greet"}, filepath.Join(root, "lib/L.kt"))
+	scopes, err := searchAll(ctx, e, []string{"greet"}, filepath.Join(root, "lib/L.kt"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -135,7 +146,7 @@ func TestSearchAnalysis(t *testing.T) {
 	}
 	search := func(word, from string) Scope {
 		t.Helper()
-		scopes, err := e.Search(ctx, []string{word}, filepath.Join(root, from))
+		scopes, err := searchAll(ctx, e, []string{word}, filepath.Join(root, from))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -187,6 +198,99 @@ func TestSearchAnalysis(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(t, "lib's completion", func() bool { return m.hasLast() && !m.hasSearch() })
+}
+
+// TestSearchReleasesAsItGoes checks that a search over more modules than
+// KeepSearched releases the analysis of a module it doesn't keep as soon
+// as its scope is visited, before the next visit and so before Search
+// returns, that the scopes are still whole, and that a visit's error
+// stops the search.
+func TestSearchReleasesAsItGoes(t *testing.T) {
+	needStdlib(t)
+	root, _ := filepath.EvalSymlinks(t.TempDir())
+	names := []string{"a", "b", "c", "d", "e", "f"}
+	mods := `  {"name": "lib", "roots": ["lib"], "noJdk": true}`
+	files := map[string]string{"lib/L.kt": "package lib\n\nclass Greeter { fun greet() = 1 }\n"}
+	for _, n := range names {
+		mods += `,
+  {"name": "` + n + `", "roots": ["` + n + `"], "dependsOn": ["lib"], "noJdk": true}`
+		files[n+"/U.kt"] = "package " + n + "\n\nimport lib.Greeter\n\nfun use() = Greeter().greet()\n"
+		files[n+"/V.kt"] = "package " + n + "\n\nfun other() = 2\n"
+	}
+	files["kcls.json"] = `{"modules": [
+` + mods + `
+]}`
+	write(t, root, files)
+	e := New(Options{Files: &diskFiles{}, CacheDir: t.TempDir(), NoImport: true, Logf: t.Logf, SourcesTTL: time.Hour, KeepSearched: 1})
+	t.Cleanup(e.Close)
+	e.AddRoot(root)
+	ctx := context.Background()
+	mod := func(path string) *module {
+		t.Helper()
+		m, err := e.module(ctx, path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+	lib := mod(filepath.Join(root, "lib/L.kt"))
+
+	var visited []Scope
+	checked := 0
+	err := e.Search(ctx, []string{"Greeter"}, filepath.Join(root, "lib/L.kt"), func(s Scope) error {
+		// Each module visited before, but the kept one, has released its
+		// analyses.
+		for _, v := range visited {
+			m := mod(v.Files[0].Snapshot.Path())
+			if m == lib {
+				continue
+			}
+			checked++
+			if m.hasLast() || m.hasSearch() {
+				t.Errorf("visiting %s: %s still holds its analysis", s.Analysis.Module, v.Analysis.Module)
+			}
+		}
+		visited = append(visited, s)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if checked == 0 {
+		t.Fatal("no module checked for release")
+	}
+	var found []string
+	for _, s := range visited {
+		for _, f := range s.Files {
+			if d := features.Diagnostics(s.Analysis, f); len(d) != 0 {
+				t.Errorf("%s: %+v", f.Snapshot.Path(), d)
+			}
+			found = append(found, filepath.Base(filepath.Dir(f.Snapshot.Path())))
+		}
+	}
+	slices.Sort(found)
+	if want := append([]string{"a", "b", "c", "d", "e", "f"}, "lib"); !slices.Equal(found, want) {
+		t.Errorf("found in %v, want %v", found, want)
+	}
+	if !e.kept(lib) || !lib.hasSearch() && !lib.hasLast() {
+		t.Error("lib, the first module searched, isn't kept")
+	}
+	for _, n := range names {
+		if m := mod(filepath.Join(root, n, "U.kt")); m.hasLast() || m.hasSearch() || e.kept(m) {
+			t.Errorf("after the search, %s keeps its analysis", n)
+		}
+	}
+
+	// A visit's error stops the search and is returned.
+	stop := errors.New("stop")
+	calls := 0
+	err = e.Search(ctx, []string{"Greeter"}, filepath.Join(root, "lib/L.kt"), func(Scope) error {
+		calls++
+		return stop
+	})
+	if err != stop || calls != 1 {
+		t.Errorf("search with a failing visit: %v after %d visits", err, calls)
+	}
 }
 
 // waitFor waits up to a minute for cond.
