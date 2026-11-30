@@ -339,7 +339,7 @@ func TestRoots(t *testing.T) {
 		t.Errorf("definition of greet: %+v", links)
 	}
 	// References to lib's Greeter are searched in app too.
-	scopes, err := e.Search(ctx, []string{"Greeter"}, filepath.Join(lib, "src/L.kt"))
+	scopes, err := searchAll(ctx, e, []string{"Greeter"}, filepath.Join(lib, "src/L.kt"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -486,7 +486,7 @@ func TestSearchReleases(t *testing.T) {
 	}
 	search := func() {
 		t.Helper()
-		scopes, err := e.Search(ctx, []string{"Greeter"}, filepath.Join(root, "lib/L.kt"))
+		scopes, err := searchAll(ctx, e, []string{"Greeter"}, filepath.Join(root, "lib/L.kt"))
 		if err != nil {
 			t.Fatal(err)
 		}

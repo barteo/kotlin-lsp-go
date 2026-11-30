@@ -88,12 +88,8 @@ func MoveFiles(ctx context.Context, s Searcher, analyze Analyzer, moves map[stri
 				continue
 			}
 			oldFQ, newFQ := qualify(m.old, k.Name), qualify(m.new, k.Name)
-			scopes, err := s.Search(ctx, []string{k.Name}, m.f.Snapshot.Path())
-			if err != nil {
-				return nil, err
-			}
 			done := map[[2]any]bool{}
-			for _, sc := range scopes {
+			err := s.Search(ctx, []string{k.Name}, m.f.Snapshot.Path(), func(sc Scope) error {
 				for _, sf := range sc.Files {
 					for _, o := range Occurrences(sc.Analysis, sf, k) {
 						if o.Kind == OccurrenceDeclaration || done[[2]any{sf.Snapshot.Path(), o.Node.Range().Start}] {
@@ -103,6 +99,10 @@ func MoveFiles(ctx context.Context, s Searcher, analyze Analyzer, moves map[stri
 						edits[sf.URI] = append(edits[sf.URI], referenceEdits(sf, o.Node, m.old, m.new, oldFQ, newFQ, packageOf(sf), addImport)...)
 					}
 				}
+				return nil
+			})
+			if err != nil {
+				return nil, err
 			}
 		}
 		// Its references to the other declarations of its old package.
