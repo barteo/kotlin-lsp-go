@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"errors"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -37,12 +38,16 @@ type module struct {
 	mu       sync.Mutex
 	srcs     map[*project.Module][]string // a module's source files
 	srcsAt   time.Time
+	ownSrcs  []string // the module's own source files, listed alone
+	ownAt    time.Time
 	last     *features.Analysis
 	lastKey  []*features.File
 	lastGen  uint64 // the generation of the run that made last
 	running  *run
 	gen      uint64 // the last run's generation
 	analyses int
+	search   *searchRun // the last search analysis, finished or running
+	searches int
 }
 
 // run is an analysis of some files, which the requests for those files
@@ -54,6 +59,28 @@ type run struct {
 	done   chan struct{}
 	res    *features.Analysis
 	err    error
+}
+
+// searchRun is a search analysis (module.analyzeFor) of some files,
+// which checks only check, the paths of the module's own files a search
+// found its words in.
+type searchRun struct {
+	key    []*features.File
+	check  map[string]bool
+	cancel context.CancelFunc
+	done   chan struct{}
+	res    *features.Analysis
+	err    error
+}
+
+// failed reports whether the search analysis ended with an error.
+func (s *searchRun) failed() bool {
+	select {
+	case <-s.done:
+		return s.err != nil
+	default:
+		return false
+	}
 }
 
 func (e *Engine) newModule(r *root, pm *project.Module) *module {
@@ -126,7 +153,10 @@ func (m *module) close() {
 	if m.running != nil {
 		m.running.cancel()
 	}
-	m.last, m.lastKey = nil, nil
+	if m.search != nil {
+		m.search.cancel()
+	}
+	m.last, m.lastKey, m.search = nil, nil, nil
 	m.mu.Unlock()
 	m.libMu.Lock()
 	defer m.libMu.Unlock()
@@ -143,13 +173,18 @@ func (m *module) close() {
 
 // release forgets the module's last analysis and what its session's
 // next update would start from, unless an analysis is running: the next
-// analysis checks every file again. Its class path stays open. It
-// reports whether there was an analysis to forget.
+// analysis checks every file again. It forgets its search analysis, but
+// one running. Its class path stays open. It reports whether there was
+// an analysis to forget.
 func (m *module) release() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	searched := false
+	if s := m.search; s != nil && isDone(s.done) {
+		m.search, searched = nil, true
+	}
 	if m.running != nil || m.last == nil {
-		return false
+		return searched
 	}
 	m.last, m.lastKey = nil, nil
 	m.libMu.Lock()
@@ -161,6 +196,16 @@ func (m *module) release() bool {
 	return true
 }
 
+// isDone reports whether done is closed.
+func isDone(done chan struct{}) bool {
+	select {
+	case <-done:
+		return true
+	default:
+		return false
+	}
+}
+
 // hasLast reports whether the module keeps an analysis.
 func (m *module) hasLast() bool {
 	m.mu.Lock()
@@ -168,9 +213,16 @@ func (m *module) hasLast() bool {
 	return m.last != nil
 }
 
+// hasSearch reports whether the module keeps a search analysis.
+func (m *module) hasSearch() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.search != nil
+}
+
 func (m *module) invalidateSources() {
 	m.mu.Lock()
-	m.srcs = nil
+	m.srcs, m.ownSrcs = nil, nil
 	m.mu.Unlock()
 }
 
@@ -257,6 +309,31 @@ func (m *module) sources() map[*project.Module][]string {
 	return srcs
 }
 
+// ownSources returns the module's own source files, listing only its
+// own directories when the list is older than the TTL.
+func (m *module) ownSources() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.srcs != nil && time.Since(m.srcsAt) < m.e.opts.SourcesTTL {
+		return m.srcs[m.pm]
+	}
+	if m.ownSrcs == nil || time.Since(m.ownAt) >= m.e.opts.SourcesTTL {
+		m.ownSrcs, m.ownAt = m.pm.Sources(), time.Now()
+	}
+	return m.ownSrcs
+}
+
+// firstSource returns the path of the module's first own Kotlin file, or
+// "" if it has none.
+func (m *module) firstSource() string {
+	for _, p := range m.ownSources() {
+		if strings.HasSuffix(p, ".kt") {
+			return p
+		}
+	}
+	return ""
+}
+
 // files returns the current files to analyze: the module's own Kotlin
 // files, path among them, and its Java files and those of its
 // dependencies. own are the paths of the module's own Kotlin files.
@@ -334,6 +411,88 @@ func (m *module) analyze(ctx context.Context, path string) (*features.Analysis, 
 	}
 }
 
+// analyzeFor returns an analysis of the module's current files that has
+// the facts of the files at paths, its own Kotlin files that a search
+// found its words in. It is the module's analysis if the module has a
+// current one, or one running, or if paths are more than half of its
+// files; else it is a search analysis, which checks only those files and
+// declares the others they can reach (features.Reach), with warnings
+// off. A search analysis is kept, for a later search whose files it
+// checked; the next one also checks this one's files.
+func (m *module) analyzeFor(ctx context.Context, paths []string) (*features.Analysis, error) {
+	for {
+		files, own, err := m.files(paths[0])
+		if err != nil {
+			return nil, err
+		}
+		m.mu.Lock()
+		whole := m.last != nil && slices.Equal(m.lastKey, files) ||
+			m.running != nil && slices.Equal(m.running.key, files)
+		s := m.search
+		if !whole && (s == nil || !slices.Equal(s.key, files) || !covers(s.check, paths) || s.failed()) {
+			check := map[string]bool{}
+			if s != nil && slices.Equal(s.key, files) && !s.failed() {
+				maps.Copy(check, s.check)
+			}
+			for _, p := range paths {
+				check[p] = true
+			}
+			if whole = 2*len(check) > len(own); !whole {
+				if s != nil {
+					s.cancel() // out of date, or checks too little
+				}
+				s = m.startSearch(files, own, check)
+			}
+		}
+		m.mu.Unlock()
+		if whole {
+			return m.analyze(ctx, paths[0])
+		}
+		select {
+		case <-s.done:
+			if s.err != nil && errors.Is(s.err, context.Canceled) && ctx.Err() == nil && m.e.ctx.Err() == nil {
+				continue // superseded
+			}
+			return s.res, s.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+}
+
+// covers reports whether check has every one of paths.
+func covers(check map[string]bool, paths []string) bool {
+	for _, p := range paths {
+		if !check[p] {
+			return false
+		}
+	}
+	return true
+}
+
+// startSearch starts a search analysis of files that checks check. The
+// caller holds m.mu.
+func (m *module) startSearch(files []*features.File, own []string, check map[string]bool) *searchRun {
+	ctx, cancel := context.WithCancel(m.e.ctx)
+	s := &searchRun{key: files, check: check, cancel: cancel, done: make(chan struct{})}
+	m.search = s
+	m.searches++
+	go func() {
+		defer cancel()
+		res, err := m.run(ctx, files, own, nil, check)
+		s.res, s.err = res, err
+		if err != nil {
+			m.mu.Lock()
+			if m.search == s {
+				m.search = nil
+			}
+			m.mu.Unlock()
+		}
+		close(s.done)
+	}()
+	return s
+}
+
 // start starts analyzing files. The caller holds m.mu.
 func (m *module) start(files []*features.File, own []string) *run {
 	ctx, cancel := context.WithCancel(m.e.ctx)
@@ -343,7 +502,7 @@ func (m *module) start(files []*features.File, own []string) *run {
 	m.analyses++
 	go func() {
 		defer cancel()
-		res, err := m.run(ctx, files, own, nil)
+		res, err := m.run(ctx, files, own, nil, nil)
 		m.mu.Lock()
 		if m.running == r {
 			m.running = nil
@@ -351,6 +510,9 @@ func (m *module) start(files []*features.File, own []string) *run {
 		if err == nil && r.gen > m.lastGen {
 			// A run that finishes after a later one doesn't replace it.
 			m.last, m.lastKey, m.lastGen = res, files, r.gen
+			if s := m.search; s != nil && isDone(s.done) && slices.Equal(s.key, files) {
+				m.search = nil // the module's analysis has its facts
+			}
 		}
 		m.mu.Unlock()
 		r.res, r.err = res, err
@@ -360,12 +522,25 @@ func (m *module) start(files []*features.File, own []string) *run {
 }
 
 // run analyzes files; complete, if it isn't nil, asks for a completion.
-func (m *module) run(ctx context.Context, files []*features.File, own []string, complete *analysis.Complete) (*features.Analysis, error) {
+// A search analysis, with check, checks only the Kotlin files whose paths
+// are in check: it declares those of the others that they can reach, and
+// leaves out the rest.
+func (m *module) run(ctx context.Context, files []*features.File, own []string, complete *analysis.Complete, check map[string]bool) (*features.Analysis, error) {
 	lib, sess, err := m.library()
 	if err != nil {
 		return nil, err
 	}
-	var opts = analysis.Options{Warnings: complete == nil, ExtraWarnings: true, Complete: complete}
+	search := check != nil
+	total := 0
+	if search {
+		for _, f := range files {
+			if strings.HasSuffix(f.Snapshot.Path(), ".kt") {
+				total++
+			}
+		}
+		files = features.Reach(files, check)
+	}
+	var opts = analysis.Options{Warnings: complete == nil && !search, ExtraWarnings: !search, Complete: complete}
 	var kt []*features.File
 	for _, f := range files {
 		switch filepath.Ext(f.Snapshot.Path()) {
@@ -379,12 +554,16 @@ func (m *module) run(ctx context.Context, files []*features.File, own []string, 
 	for _, f := range kt {
 		snaps = append(snaps, f.Snapshot)
 	}
-	if incremental {
+	if incremental || search {
 		// The modules it depends on are checked by their own analyses:
-		// this one only declares their sources.
-		mine := make(map[string]bool, len(own))
-		for _, p := range own {
-			mine[p] = true
+		// this one only declares their sources. A search analysis
+		// declares all but check.
+		mine := check
+		if !search {
+			mine = make(map[string]bool, len(own))
+			for _, p := range own {
+				mine[p] = true
+			}
 		}
 		for _, f := range kt {
 			if p := f.Snapshot.Path(); !mine[p] {
@@ -398,7 +577,7 @@ func (m *module) run(ctx context.Context, files []*features.File, own []string, 
 	start := time.Now()
 	var res *analysis.Result
 	how := ""
-	if incremental && complete == nil {
+	if incremental && complete == nil && !search {
 		before := sess.Stats().Incremental
 		res, err = sess.Update(ctx, snaps, opts)
 		if sess.Stats().Incremental > before {
@@ -413,9 +592,13 @@ func (m *module) run(ctx context.Context, files []*features.File, own []string, 
 		}
 		return nil, err
 	}
-	if complete == nil {
+	switch {
+	case search:
+		m.e.logf("engine: %s: search analysis checked %d files, declared %d of %d in %v",
+			m.pm.ID, len(kt)-len(opts.Declared), len(opts.Declared), total-(len(kt)-len(opts.Declared)), time.Since(start).Round(time.Millisecond))
+	case complete == nil:
 		m.e.logf("engine: %s: analyzed %d files%s in %v", m.pm.ID, len(kt), how, time.Since(start).Round(time.Millisecond))
-	} else {
+	default:
 		m.e.logf("engine: %s: completion in %v", m.pm.ID, time.Since(start).Round(time.Millisecond))
 	}
 	var libs features.Libraries
@@ -472,9 +655,10 @@ func siblingSources(jar string) []string {
 
 // Stats are counters for tests and logs.
 type Stats struct {
-	// Analyses are the analyses started, but completions; Incremental
-	// the updates of the module's session that checked only some files.
-	Analyses, Incremental int
+	// Analyses are the analyses started, but completions and search
+	// analyses; Incremental the updates of the module's session that
+	// checked only some files; Searches the search analyses started.
+	Analyses, Incremental, Searches int
 }
 
 // Stats returns the counters of the module of path.
@@ -488,7 +672,7 @@ func (e *Engine) Stats(path string) (Stats, error) {
 	m.libMu.Unlock()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	st := Stats{Analyses: m.analyses}
+	st := Stats{Analyses: m.analyses, Searches: m.searches}
 	if sess != nil {
 		st.Incremental = int(sess.Stats().Incremental)
 	}

@@ -9,6 +9,7 @@ package features
 
 import (
 	"strings"
+	"sync"
 
 	"github.com/barteo/kotlin-compiler-go/psi"
 	"github.com/barteo/kotlin-lsp-go/internal/protocol"
@@ -19,6 +20,9 @@ type File struct {
 	URI      protocol.DocumentURI
 	Snapshot *psi.Snapshot
 	Mapper   *protocol.Mapper
+
+	namesOnce sync.Once
+	names     *Names
 }
 
 // NewFile parses text as the file at path, mapping positions in enc.

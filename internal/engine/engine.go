@@ -20,6 +20,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/barteo/kotlin-lsp-go/internal/features"
@@ -74,9 +75,15 @@ type Engine struct {
 	roots   []*root
 	singles map[string]*module // single-file modules, by path
 
-	searchMu  sync.Mutex
-	searched  []*module   // modules searches analyzed, most recent first
-	freeTimer *time.Timer // returns released analyses' memory; nil if never
+	searchMu     sync.Mutex
+	searched     []*module          // modules searches analyzed, most recent first
+	freeTimer    *time.Timer        // returns released analyses' memory; nil if never
+	refreshTimer *time.Timer        // refreshes the kept analyses; nil if never
+	refreshStop  context.CancelFunc // stops the refresh under way, if any
+	keptMu       sync.Mutex         // held while analyzing kept modules
+
+	warmMu  sync.Mutex // held while warming
+	warming bool       // Warm was called; guarded by mu
 }
 
 // root is a workspace folder.
@@ -119,6 +126,12 @@ func (e *Engine) Close() {
 	if e.freeTimer != nil {
 		e.freeTimer.Stop()
 	}
+	if e.refreshTimer != nil {
+		e.refreshTimer.Stop()
+	}
+	if e.refreshStop != nil {
+		e.refreshStop()
+	}
 	e.searchMu.Unlock()
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -155,7 +168,11 @@ func (e *Engine) AddRoot(path string) {
 	e.mu.Lock()
 	e.roots = append(e.roots, r)
 	e.relink(r, true)
+	warming := e.warming
 	e.mu.Unlock()
+	if warming {
+		go e.warm()
+	}
 	if stale && !e.opts.NoImport {
 		e.mu.Lock()
 		r.provisional = ws.Source == "folder"
@@ -256,8 +273,12 @@ func (e *Engine) startImport(r *root) {
 			}
 			r.provisional = false
 		}
+		warming := e.warming && !superseded && err == nil
 		e.mu.Unlock()
 		close(done)
+		if warming {
+			go e.warm()
+		}
 		if superseded || errors.Is(err, context.Canceled) && e.ctx.Err() != nil {
 			end("")
 			return
@@ -346,7 +367,11 @@ func (e *Engine) Changed(path string, created, deleted bool) {
 		}
 		return
 	}
-	if !created && !deleted || !project.IsSource(path) {
+	if !project.IsSource(path) {
+		return
+	}
+	e.refreshLater()
+	if !created && !deleted {
 		return
 	}
 	e.mu.Lock()
@@ -386,11 +411,123 @@ func (e *Engine) Analyze(ctx context.Context, path string) (*features.Analysis, 
 	if e.IsLibrarySource(path) {
 		return nil, errors.New("library sources are not analyzed")
 	}
+	e.refreshLater()
 	m, err := e.module(ctx, path)
 	if err != nil {
 		return nil, err
 	}
 	return m.analyze(ctx, path)
+}
+
+// Edited tells the engine that the client changed a document: the kept
+// analyses are brought up to date after a pause (refreshLater).
+func (e *Engine) Edited() {
+	e.refreshLater()
+}
+
+// Warm reads and parses every Kotlin and Java source of the workspaces in
+// the background, on half the processors, with what Reach needs of each,
+// then prepares searches (prepareSearches); again when a workspace is
+// added or imported. The server calls it when the client watches files,
+// which keeps the parses current.
+func (e *Engine) Warm() {
+	e.mu.Lock()
+	e.warming = true
+	e.mu.Unlock()
+	go e.warm()
+}
+
+func (e *Engine) warm() {
+	e.warmMu.Lock()
+	defer e.warmMu.Unlock()
+	for {
+		// A workspace's first import makes its modules.
+		e.mu.Lock()
+		var wait chan struct{}
+		for _, r := range e.roots {
+			if r.provisional && r.importing != nil {
+				wait = r.importing
+			}
+		}
+		e.mu.Unlock()
+		if wait == nil {
+			break
+		}
+		select {
+		case <-wait:
+		case <-e.ctx.Done():
+			return
+		}
+	}
+	start := time.Now()
+	mods := e.allModules()
+	seen := map[string]bool{}
+	var paths []string
+	for _, m := range mods {
+		for _, p := range m.ownSources() {
+			if !seen[p] && (strings.HasSuffix(p, ".kt") || strings.HasSuffix(p, ".java")) {
+				seen[p] = true
+				paths = append(paths, p)
+			}
+		}
+	}
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	for range max(runtime.GOMAXPROCS(0)/2, 1) {
+		wg.Go(func() {
+			for {
+				i := int(next.Add(1) - 1)
+				if i >= len(paths) || e.ctx.Err() != nil {
+					return
+				}
+				if f, err := e.opts.Files.File(paths[i]); err == nil {
+					f.Names()
+				}
+			}
+		})
+	}
+	wg.Wait()
+	if e.ctx.Err() != nil {
+		return
+	}
+	e.logf("engine: read %d sources in %v", len(paths), time.Since(start).Round(time.Millisecond))
+	e.prepareSearches(mods)
+}
+
+// prepareSearches keeps the analyses of the KeepSearched modules with the
+// most dependencies, which most searches look in, as if a search had
+// analyzed them, and analyzes them: the first search then usually needs
+// no analysis. Modules a search keeps already count; those with an open
+// document don't.
+func (e *Engine) prepareSearches(mods []*module) {
+	var cands []*module
+	for _, m := range mods {
+		if m.firstSource() != "" && !e.hasOpen(m) {
+			cands = append(cands, m)
+		}
+	}
+	slices.SortStableFunc(cands, func(a, b *module) int { return len(b.deps) - len(a.deps) })
+	e.searchMu.Lock()
+	// The modules of an earlier model are closed.
+	e.searched = slices.DeleteFunc(e.searched, func(m *module) bool { return !slices.Contains(mods, m) })
+	var picked []*module
+	var ids []string
+	for _, m := range cands {
+		if len(e.searched) >= max(e.opts.KeepSearched, 0) {
+			break
+		}
+		if !slices.Contains(e.searched, m) {
+			e.searched = append(e.searched, m)
+			picked = append(picked, m)
+			ids = append(ids, m.pm.ID)
+		}
+	}
+	e.searchMu.Unlock()
+	if len(picked) == 0 {
+		return
+	}
+	e.logf("engine: preparing searches in %s", strings.Join(ids, ", "))
+	e.analyzeKept(e.ctx, func(m *module) bool { return slices.Contains(picked, m) })
 }
 
 // module returns the module of the file at path, waiting for its
@@ -500,5 +637,5 @@ func (e *Engine) Complete(ctx context.Context, f *features.File, c *analysis.Com
 			files[i] = f
 		}
 	}
-	return m.run(ctx, files, own, c)
+	return m.run(ctx, files, own, c, nil)
 }
