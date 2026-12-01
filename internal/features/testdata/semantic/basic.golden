@@ -1,7 +1,7 @@
 ==== shapes.kt
 == diagnostics
 26:67-26:80 info unsupported:unsupported types in signature [{ it.area() }]: 'maxByOrNull' uses types kc doesn't support
-26:69-26:71 error  [it]: unresolved reference: it
+26:69-26:71 error UNRESOLVED_REFERENCE [it]: unresolved reference: it
 == names
 1: shapes=namespace
 8: Shape=interface.declaration
@@ -16,8 +16,8 @@
 26: T=typeParameter.declaration Shape=interface largest=function.declaration shapes=parameter.declaration.readonly List=class.defaultLibrary T=typeParameter T=typeParameter shapes=parameter.readonly maxByOrNull=function area=function
 ==== use.kt
 == diagnostics
-15:10-15:19 error  [undefined]: unresolved reference: undefined
-16:15-16:19 error  [nope]: unresolved reference: nope
+15:10-15:19 error UNRESOLVED_REFERENCE [undefined]: unresolved reference: undefined
+16:15-16:19 error UNRESOLVED_REFERENCE [nope]: unresolved reference: nope
 17:15-17:17 warning INTEGER_LITERAL_CAST_INSTEAD_OF_TO_CALL [as]: use 'toInt' to give the type explicitly
 == names
 1: app=namespace
@@ -28,7 +28,7 @@
 8: circles=variable.declaration.readonly listOf=function.defaultLibrary Circle=class Circle=class
 9: total=variable.declaration
 10: c=variable.declaration.readonly circles=variable.readonly
-11: total=variable c=variable area=method
+11: total=variable c=variable.readonly area=method
 13: big=variable.declaration.readonly Shape=interface largest=function circles=variable.readonly
 14: println=function.defaultLibrary big=variable.readonly name=property.readonly total=variable
 15: undefined=function total=variable

@@ -7,8 +7,25 @@
 11: n=variable.declaration.readonly add=function
 12: s=variable.declaration.readonly String=class.defaultLibrary xs=parameter.readonly first=function.defaultLibrary
 13: xs=parameter.readonly add=method.defaultLibrary s=variable.readonly
-14: n=variable inc=function
+14: n=variable.readonly inc=function
 == at 11:18 add
+hover [add]:
+  ```kotlin
+  fun add(a: Int, b: Int): Int
+  ```
+  
+  ---
+  
+  Adds `a` and `b`.
+  
+  **Parameters**
+  - `a` — the first
+  - `b` — the second
+  
+  **Returns**
+  - their sum
+definition: broken.kt:8:5 [add]
+highlights: 8:5 11:18
 == at 12:29 first
 hover [first]:
   ```kotlin
@@ -29,4 +46,5 @@ hover [n]:
   ```kotlin
   val n
   ```
-highlights: 14:10
+definition: broken.kt:11:9 [n]
+highlights: 11:9 14:10

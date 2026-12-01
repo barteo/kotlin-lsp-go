@@ -1,31 +1,25 @@
 ==== fixes.kt
-== 4:1  unresolved import: kotlin.collections.ArrayList
-== 21:1  class 'Person' is not abstract and does not implement abstract member 'greet'
+== 4:1 UNRESOLVED_IMPORT unresolved import: kotlin.collections.ArrayList
+== 21:1 ABSTRACT_MEMBER_NOT_IMPLEMENTED class 'Person' is not abstract and does not implement abstract members: 'greet', 'name'
   Implement members [quickfix] (preferred)
     21:23-22:1 "\n" -> "\n    override fun greet(other: String): String {\n        TODO(\"Not yet implemented\")\n    }\n\n    override val name: String\n        get() = TODO(\"Not yet implemented\")\n"
-== 21:1  class 'Person' is not abstract and does not implement abstract member 'name'
-  Implement members [quickfix] (preferred)
-    21:23-22:1 "\n" -> "\n    override fun greet(other: String): String {\n        TODO(\"Not yet implemented\")\n    }\n\n    override val name: String\n        get() = TODO(\"Not yet implemented\")\n"
-== 24:1  class 'Nobody' is not abstract and does not implement abstract member 'greet'
+== 24:1 ABSTRACT_MEMBER_NOT_IMPLEMENTED class 'Nobody' is not abstract and does not implement abstract members: 'greet', 'name'
   Implement members [quickfix] (preferred)
     24:22-24:22 "" -> " {\n    override fun greet(other: String): String {\n        TODO(\"Not yet implemented\")\n    }\n\n    override val name: String\n        get() = TODO(\"Not yet implemented\")\n}"
-== 24:1  class 'Nobody' is not abstract and does not implement abstract member 'name'
-  Implement members [quickfix] (preferred)
-    24:22-24:22 "" -> " {\n    override fun greet(other: String): String {\n        TODO(\"Not yet implemented\")\n    }\n\n    override val name: String\n        get() = TODO(\"Not yet implemented\")\n}"
-== 26:34  'when' expression must be exhaustive, add necessary 'else' branch
+== 26:34 NO_ELSE_IN_WHEN 'when' expression must be exhaustive, add necessary 'else' branch
   Add remaining branches [quickfix] (preferred)
     28:1-28:1 "" -> "    Color.GREEN -> TODO()\n    Color.BLUE -> TODO()\n"
   Add 'else' branch [quickfix]
     28:1-28:1 "" -> "    else -> TODO()\n"
-== 30:30  'when' expression must be exhaustive, add necessary 'else' branch
+== 30:30 NO_ELSE_IN_WHEN 'when' expression must be exhaustive, add necessary 'else' branch
   Add remaining branches [quickfix] (preferred)
     32:1-32:1 "" -> "    Shape.Dot -> TODO()\n    is Shape.Square -> TODO()\n"
   Add 'else' branch [quickfix]
     32:1-32:1 "" -> "    else -> TODO()\n"
-== 40:13  unresolved reference: measureTime
+== 40:13 UNRESOLVED_REFERENCE unresolved reference: measureTime
   Import 'kotlin.time.measureTime' [quickfix] (preferred)
     6:23-6:23 "" -> "\nimport kotlin.time.measureTime"
-== 51:15  cannot access 'java.io.Serializable' which is a supertype of 'kotlin.random.Random.Default'. Check your module classpath for missing or conflicting dependencies
+== 51:15 MISSING_DEPENDENCY_SUPERCLASS cannot access 'java.io.Serializable' which is a supertype of 'kotlin.random.Random.Default'. Check your module classpath for missing or conflicting dependencies
 == 35:5 UNUSED_VARIABLE variable 'never' is never used
   Remove variable 'never' [quickfix]
     35:1-36:1 "    val never = 42\n" -> ""
