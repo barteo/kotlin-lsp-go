@@ -20,7 +20,7 @@
 1 items, incomplete false
   topLevel [3] "(count: Int, name: String)" "Int" -> "topLevel($0)"
 == scope.kt:17:18 "max(count, co"
-62 items, incomplete false
+69 items, incomplete false
   count [6] "" "Int"
   context [3] "(with: T, block: (T) -> R)" "R" -> "context($0)"
   context [3] "(a: A, b: B, block: (A, B) -> R)" "R" -> "context($0)"
@@ -151,7 +151,8 @@ signatures, active 0, parameter 0:
 1 items, incomplete false
   value [10] "" "Int"
 == scope.kt:33:7 "if"
-4 items, incomplete false
+5 items, incomplete false
+  ifOrNull [3] "(condition: Boolean, block: () -> T)" "T?" -> "ifOrNull($0)"
   if [14]
   ifn [15] -> "if (${1:x} == null) {\n        $0\n    }"
   InstantFormatException [7] "" "kotlin.time" +"\nimport kotlin.time.InstantFormatException"
