@@ -203,8 +203,8 @@ func TestSearchAnalysis(t *testing.T) {
 // TestSearchReleasesAsItGoes checks that a search over more modules than
 // KeepSearched releases the analysis of a module it doesn't keep as soon
 // as its scope is visited, before the next visit and so before Search
-// returns, that the scopes are still whole, and that a visit's error
-// stops the search.
+// returns, with its class path, that the scopes are still whole, and that
+// a visit's error stops the search.
 func TestSearchReleasesAsItGoes(t *testing.T) {
 	needStdlib(t)
 	root, _ := filepath.EvalSymlinks(t.TempDir())
@@ -249,6 +249,9 @@ func TestSearchReleasesAsItGoes(t *testing.T) {
 			if m.hasLast() || m.hasSearch() {
 				t.Errorf("visiting %s: %s still holds its analysis", s.Analysis.Module, v.Analysis.Module)
 			}
+			if m.hasLibrary() {
+				t.Errorf("visiting %s: %s still holds its class path", s.Analysis.Module, v.Analysis.Module)
+			}
 		}
 		visited = append(visited, s)
 		return nil
@@ -276,8 +279,40 @@ func TestSearchReleasesAsItGoes(t *testing.T) {
 		t.Error("lib, the first module searched, isn't kept")
 	}
 	for _, n := range names {
-		if m := mod(filepath.Join(root, n, "U.kt")); m.hasLast() || m.hasSearch() || e.kept(m) {
-			t.Errorf("after the search, %s keeps its analysis", n)
+		if m := mod(filepath.Join(root, n, "U.kt")); m.hasLast() || m.hasSearch() || e.kept(m) || m.hasLibrary() {
+			t.Errorf("after the search, %s keeps its analysis or its class path", n)
+		}
+	}
+	if !lib.hasLibrary() {
+		t.Error("lib, kept, closed its class path")
+	}
+
+	// A released module opens its class path again for its next
+	// analysis, and a search again finds the same.
+	a, err := e.Analyze(ctx, filepath.Join(root, "a/U.kt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f := a.File(filepath.Join(root, "a/U.kt")); f == nil {
+		t.Error("a's analysis has no U.kt")
+	} else if d := features.Diagnostics(a, f); len(d) != 0 {
+		t.Errorf("a/U.kt after a reopen: %+v", d)
+	}
+	if !mod(filepath.Join(root, "a/U.kt")).hasLibrary() {
+		t.Error("a's analysis didn't open its class path")
+	}
+	scopes, err := searchAll(ctx, e, []string{"Greeter"}, filepath.Join(root, "lib/L.kt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(scopes) != len(visited) {
+		t.Errorf("second search: %d scopes, want %d", len(scopes), len(visited))
+	}
+	for _, s := range scopes {
+		for _, f := range s.Files {
+			if d := features.Diagnostics(s.Analysis, f); len(d) != 0 {
+				t.Errorf("second search: %s: %+v", f.Snapshot.Path(), d)
+			}
 		}
 	}
 
@@ -290,6 +325,59 @@ func TestSearchReleasesAsItGoes(t *testing.T) {
 	})
 	if err != stop || calls != 1 {
 		t.Errorf("search with a failing visit: %v after %d visits", err, calls)
+	}
+}
+
+// TestReleaseInUse checks that release keeps a module's class path while
+// an analysis uses it, as a completion's, which neither the module's
+// running analysis nor its search analysis is, and closes it after.
+func TestReleaseInUse(t *testing.T) {
+	needStdlib(t)
+	root := searchWorkspace(t)
+	e := New(Options{Files: &diskFiles{}, CacheDir: t.TempDir(), NoImport: true, Logf: t.Logf, SourcesTTL: time.Hour})
+	t.Cleanup(e.Close)
+	e.AddRoot(root)
+	ctx := context.Background()
+	path := filepath.Join(root, "lib/L.kt")
+	if _, err := e.Analyze(ctx, path); err != nil {
+		t.Fatal(err)
+	}
+	m, err := e.module(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lib, _, done, err := m.library()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !m.release() {
+		t.Error("release of an analyzed module freed nothing")
+	}
+	if m.hasLast() || !m.hasLibrary() {
+		t.Fatalf("release with the class path in use: last %v, class path %v", m.hasLast(), m.hasLibrary())
+	}
+	again, _, done2, err := m.library()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again != lib {
+		t.Error("the class path in use was opened again")
+	}
+	done2()
+	done()
+	done() // a second call changes nothing
+	if !m.release() || m.hasLibrary() {
+		t.Error("release once the class path is unused didn't close it")
+	}
+	if m.release() {
+		t.Error("a second release freed something")
+	}
+	// The next analysis opens it again.
+	if _, err := e.Analyze(ctx, path); err != nil {
+		t.Fatal(err)
+	}
+	if !m.hasLibrary() {
+		t.Error("the analysis after a release didn't open the class path")
 	}
 }
 
