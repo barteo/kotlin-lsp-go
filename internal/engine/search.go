@@ -64,8 +64,9 @@ type Scope = features.Scope
 //
 // Of the modules analyzed, it keeps the analyses of the KeepSearched
 // first and of those with an open document (keepSearched); it releases
-// those of the others as soon as visit returns, so that a search across
-// the workspace doesn't hold every module's analysis at once.
+// those of the others as soon as visit returns, with their class paths
+// (module.release), so that a search across the workspace doesn't hold
+// every module's analysis and class path at once.
 func (e *Engine) Search(ctx context.Context, words []string, from string, visit func(Scope) error) error {
 	e.refreshLater()
 	mods, err := e.searchModules(ctx, from)
@@ -189,12 +190,13 @@ func (e *Engine) searchModules(ctx context.Context, from string) ([]*module, err
 	return out, nil
 }
 
-// keepSearched releases the analyses of the modules searches analyzed,
-// but those of the KeepSearched most recent and of the modules with an
-// open document, so that a search across the workspace doesn't keep it
-// all in memory. ms are the modules a search just analyzed; released
-// reports whether the search already released some, whose memory is
-// returned to the system with that of the others (freeLater).
+// keepSearched releases the analyses and class paths of the modules
+// searches analyzed (module.release), but those of the KeepSearched most
+// recent and of the modules with an open document, so that a search
+// across the workspace doesn't keep it all in memory. ms are the modules
+// a search just analyzed; released reports whether the search already
+// released some, whose memory is returned to the system with that of the
+// others (freeLater).
 func (e *Engine) keepSearched(ms []*module, released bool) {
 	keep := max(e.opts.KeepSearched, 0)
 	e.searchMu.Lock()

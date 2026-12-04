@@ -33,7 +33,11 @@ type module struct {
 	lib    *analysis.Library
 	sess   *analysis.Session // the library's, which analyses update
 	libErr error
-	srcJar []string // sources jars and src.zip for its class path
+	// libUsers counts the analyses using lib (module.library), which
+	// release doesn't close it under: a completion's, which neither
+	// running nor search holds.
+	libUsers int
+	srcJar   []string // sources jars and src.zip for its class path
 
 	mu       sync.Mutex
 	srcs     map[*project.Module][]string // a module's source files
@@ -174,26 +178,46 @@ func (m *module) close() {
 // release forgets the module's last analysis and what its session's
 // next update would start from, unless an analysis is running: the next
 // analysis checks every file again. It forgets its search analysis, but
-// one running. Its class path stays open. It reports whether there was
-// an analysis to forget.
+// one running. When no analysis runs, not even a search analysis or a
+// completion, it also closes the module's session and class path, which
+// the next analysis opens again (module.library): kc keeps the jars a
+// closed class path listed for a while (analysis.FileRetention), so that
+// costs little. It reports whether it freed memory.
 func (m *module) release() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	searched := false
+	freed := false
 	if s := m.search; s != nil && isDone(s.done) {
-		m.search, searched = nil, true
+		m.search, freed = nil, true
 	}
-	if m.running != nil || m.last == nil {
-		return searched
+	if m.running != nil {
+		return freed
 	}
-	m.last, m.lastKey = nil, nil
+	if m.last != nil {
+		m.last, m.lastKey, freed = nil, nil, true
+	}
 	m.libMu.Lock()
 	defer m.libMu.Unlock()
-	if m.sess != nil && m.lib != nil {
+	switch {
+	case m.lib == nil:
+	case m.search == nil && m.libUsers == 0:
+		m.sess.Close()
+		m.lib.Close()
+		m.lib, m.sess, freed = nil, nil, true
+	case freed:
+		// A search analysis or a completion uses the class path: only
+		// what the session's next update would start from goes.
 		m.sess.Close()
 		m.sess = m.lib.Session()
 	}
-	return true
+	return freed
+}
+
+// hasLibrary reports whether the module's class path is open.
+func (m *module) hasLibrary() bool {
+	m.libMu.Lock()
+	defer m.libMu.Unlock()
+	return m.lib != nil
 }
 
 // isDone reports whether done is closed.
@@ -268,14 +292,32 @@ func (m *module) config() analysis.Config {
 	return cfg
 }
 
-// library opens the module's class path, once, and the session its
-// analyses update.
-func (m *module) library() (*analysis.Library, *analysis.Session, error) {
+// library opens the module's class path, unless it is open, and the
+// session its analyses update. The caller calls done when it no longer
+// uses them: release doesn't close them before.
+func (m *module) library() (lib *analysis.Library, sess *analysis.Session, done func(), err error) {
 	m.libMu.Lock()
 	defer m.libMu.Unlock()
-	if m.lib != nil || m.libErr != nil {
-		return m.lib, m.sess, m.libErr
+	if m.lib == nil && m.libErr == nil {
+		m.libErr = m.openLibrary()
 	}
+	if m.libErr != nil {
+		return nil, nil, nil, m.libErr
+	}
+	m.libUsers++
+	var once sync.Once
+	return m.lib, m.sess, func() {
+		once.Do(func() {
+			m.libMu.Lock()
+			m.libUsers--
+			m.libMu.Unlock()
+		})
+	}, nil
+}
+
+// openLibrary opens the module's class path and its session. The caller
+// holds m.libMu.
+func (m *module) openLibrary() error {
 	cfg := m.config()
 	start := time.Now()
 	lib, err := analysis.OpenLibrary(cfg)
@@ -285,12 +327,11 @@ func (m *module) library() (*analysis.Library, *analysis.Session, error) {
 		lib, err = analysis.OpenLibrary(cfg)
 	}
 	if err != nil {
-		m.libErr = err
-		return nil, nil, err
+		return err
 	}
 	m.e.logf("engine: %s: opened %d class path entries in %v", m.pm.ID, len(cfg.ClassPath), time.Since(start).Round(time.Millisecond))
 	m.lib, m.sess = lib, lib.Session()
-	return m.lib, m.sess, nil
+	return nil
 }
 
 // sources returns the source files of the module and of those it depends
@@ -526,10 +567,11 @@ func (m *module) start(files []*features.File, own []string) *run {
 // are in check: it declares those of the others that they can reach, and
 // leaves out the rest.
 func (m *module) run(ctx context.Context, files []*features.File, own []string, complete *analysis.Complete, check map[string]bool) (*features.Analysis, error) {
-	lib, sess, err := m.library()
+	lib, sess, done, err := m.library()
 	if err != nil {
 		return nil, err
 	}
+	defer done()
 	search := check != nil
 	total := 0
 	if search {
