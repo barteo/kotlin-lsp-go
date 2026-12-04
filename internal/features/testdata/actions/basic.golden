@@ -38,7 +38,7 @@
     34:1-34:1 "" -> "@Suppress(\"UNUSED_VARIABLE\")\n"
   Suppress 'UNUSED_VARIABLE' for file fixes.kt [quickfix]
     1:1-1:1 "" -> "@file:Suppress(\"UNUSED_VARIABLE\")\n\n"
-== 38:22 UNNECESSARY_SAFE_CALL unnecessary safe call on a non-null receiver of type 'String'
+== 38:22 UNNECESSARY_SAFE_CALL unnecessary safe call on a receiver of non-null type 'String'
   Replace '?.' with '.' [quickfix]
     38:20-38:22 "?." -> "."
   Suppress 'UNNECESSARY_SAFE_CALL' for function unused [quickfix]
