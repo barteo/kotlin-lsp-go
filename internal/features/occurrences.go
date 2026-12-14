@@ -72,19 +72,19 @@ func keyOf(a *Analysis, sym analysis.Symbol, call *analysis.Call) Key {
 	if call != nil {
 		k.Params = len(call.Parameters)
 	}
-	if sym.Declaration != nil {
-		if f, n, ok := a.Node(*sym.Declaration); ok {
-			k.Path, k.Offset = f.Snapshot.Path(), n.Range().Start
-			if n.NumericKind() == psi.KindFUN {
-				k.Params = len(n.Parameters())
+	if f, n, ok := symbolDecl(a, sym); ok {
+		k.Path, k.Offset = f.Snapshot.Path(), n.Range().Start
+		switch n.NumericKind() {
+		case psi.KindFUN:
+			k.Params = len(n.Parameters())
+		case psi.KindVALUE_PARAMETER:
+			if o := parameterOwner(n); o.Valid() {
+				k.Owner = o.Range().Start
 			}
-			if n.NumericKind() == psi.KindVALUE_PARAMETER {
-				if o := parameterOwner(n); o.Valid() {
-					k.Owner = o.Range().Start
-				}
-			}
-			return k
+		case psi.KindENUM_ENTRY:
+			k.FQ = sym.QualifiedName // an entry can be imported by name
 		}
+		return k
 	}
 	if sym.QualifiedName == "" && sym.Kind != "class" {
 		// A local without a declaration node, as an implicit it or one in
@@ -278,6 +278,12 @@ func Occurrences(a *Analysis, f *File, k Key) []Occurrence {
 					add(name, OccurrenceDeclaration)
 				}
 			}
+		case kind == psi.KindENUM_ENTRY:
+			if k.Path == af.Snapshot.Path() && n.Range().Start == k.Offset {
+				if name := n.NameIdentifier(); name.Valid() {
+					add(name, OccurrenceDeclaration)
+				}
+			}
 		case kind == psi.KindUSER_TYPE:
 			if hits[n.ID()] {
 				if ref := n.ChildKind(psi.KindREFERENCE_EXPRESSION); ref.Valid() {
@@ -348,4 +354,51 @@ func namedParameter(a *Analysis, af *File, ref psi.NodeRef) (psi.NodeRef, *File,
 		}
 	}
 	return psi.NodeRef{}, nil, false
+}
+
+// symbolDecl returns the declaration of sym in the sources, if it is
+// there: its Declaration, or an enum entry's, which the compiler doesn't
+// give.
+func symbolDecl(a *Analysis, sym analysis.Symbol) (*File, psi.NodeRef, bool) {
+	if sym.Declaration != nil {
+		return a.Node(*sym.Declaration)
+	}
+	if sym.Kind == "property" && sym.Owner != "" {
+		return enumEntry(a, sym.Owner, sym.Name)
+	}
+	return nil, psi.NodeRef{}, false
+}
+
+// enumEntry returns the declaration of the entry name of the enum class
+// whose JVM binary name is owner, if the class is in the sources.
+func enumEntry(a *Analysis, owner, name string) (*File, psi.NodeRef, bool) {
+	cls, ok := a.Class(fqOfBinary(owner))
+	if !ok || cls.Declaration == nil {
+		return nil, psi.NodeRef{}, false
+	}
+	f, n, ok := a.Node(*cls.Declaration)
+	if !ok {
+		return nil, psi.NodeRef{}, false
+	}
+	for e := n.ChildKind(psi.KindCLASS_BODY).FirstChild(); e.Valid(); e = e.NextSibling() {
+		if e.NumericKind() == psi.KindENUM_ENTRY && e.Name() == name {
+			return f, e, true
+		}
+	}
+	return nil, psi.NodeRef{}, false
+}
+
+// enumEntrySymbol returns the symbol of the enum entry e, which the
+// compiler gives no fact: a property of its class, as its uses refer to.
+func enumEntrySymbol(a *Analysis, af *File, e psi.NodeRef) (analysis.Symbol, bool) {
+	cls := e.Parent().Parent()
+	fa, ok := a.Result.Fact(analysis.ElementID{Snapshot: af.Snapshot.ID(), Node: cls.ID()})
+	if !ok || fa.Symbol == 0 {
+		return analysis.Symbol{}, false
+	}
+	cs, ok := a.Result.Symbol(fa.Symbol)
+	if !ok || cs.Kind != "class" {
+		return analysis.Symbol{}, false
+	}
+	return analysis.Symbol{Kind: "property", Name: e.Name(), QualifiedName: cs.QualifiedName + "." + e.Name(), Owner: cs.Name, Type: cs.Type}, true
 }

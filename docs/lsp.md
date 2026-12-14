@@ -104,7 +104,9 @@ How the server behaves:
   and definition work too. Renaming a member renames
   the members it overrides and those that override it, and a new name
   that is a keyword is quoted in backticks. Library declarations can't
-  be renamed.
+  be renamed. An enum entry in the sources is a declaration like any
+  other, though kc gives its symbol no declaration: its uses go to it,
+  and its imports are among its references.
 
   How a search is fast:
   - **Search analyses.** A module with a current analysis, or in which

@@ -62,6 +62,15 @@ func targetAt(a *Analysis, f *File, pos protocol.Position) (target, bool) {
 		t.sym, _ = a.Result.Symbol(fa.Symbol)
 		return t, true
 	}
+	if p := leaf.Parent(); p.NumericKind() == psi.KindENUM_ENTRY && p.NameIdentifier() == leaf {
+		// An enum entry's name, which has no fact.
+		sym, ok := enumEntrySymbol(a, af, p)
+		if !ok {
+			return target{}, false
+		}
+		t.node, t.sym, t.decl = p, sym, true
+		return t, true
+	}
 	for n, depth := leaf.Parent(), 0; n.Valid() && depth < 4; n, depth = n.Parent(), depth+1 {
 		switch n.NumericKind() {
 		case psi.KindREFERENCE_EXPRESSION, psi.KindUSER_TYPE, psi.KindTYPE_REFERENCE, psi.KindNULLABLE_TYPE,
@@ -132,10 +141,8 @@ func Definition(ctx context.Context, a *Analysis, f *File, pos protocol.Position
 		return nil
 	}
 	origin := t.f.Range(t.origin)
-	if t.sym.Declaration != nil {
-		if df, dn, ok := a.Node(*t.sym.Declaration); ok {
-			return []protocol.LocationLink{declLink(origin, df, dn)}
-		}
+	if df, dn, ok := symbolDecl(a, t.sym); ok {
+		return []protocol.LocationLink{declLink(origin, df, dn)}
 	}
 	if t.sym.Kind == "local" || t.sym.Kind == "parameter" {
 		return nil
@@ -342,10 +349,7 @@ func Hover(ctx context.Context, a *Analysis, f *File, pos protocol.Position) *pr
 	var sig, doc, where string
 	switch {
 	case t.sym.Kind != "":
-		var dn psi.NodeRef
-		if t.sym.Declaration != nil {
-			_, dn, _ = a.Node(*t.sym.Declaration)
-		}
+		_, dn, _ := symbolDecl(a, t.sym)
 		var lt LibraryTarget
 		if !dn.Valid() && t.sym.Kind != "local" && t.sym.Kind != "parameter" {
 			if x, ok := findLibrary(ctx, a, t); ok {
