@@ -90,14 +90,18 @@ How the server behaves:
 - **References and rename** look in the modules that can see the
   declaration: its own and those that depend on it. Only the files that
   contain its name as a word are checked. A
-  private declaration, one in a private class, and a local are looked
-  for in their own file only, and the overrides of a member are looked
+  private declaration, one in a private class, a local and a lambda's
+  parameter are looked for in their own file only; a function's or a
+  constructor's parameter, wherever its named arguments can be: where
+  the function or constructor can be called. The overrides of a member
+  are looked
   for only if it can be overridden: not in an object, a companion object
   or a final class. A
   reference counts if it resolves to the same declaration, so a
   same-named declaration in another module or class isn't one. A class's
   references include its constructor calls, type references and
-  imports; a parameter's, its named arguments. Renaming a member renames
+  imports; a parameter's, its named arguments, on which these requests
+  and definition work too. Renaming a member renames
   the members it overrides and those that override it, and a new name
   that is a keyword is quoted in backticks. Library declarations can't
   be renamed. An enum entry in the sources is a declaration like any
