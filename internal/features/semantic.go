@@ -48,6 +48,20 @@ func targetAt(a *Analysis, f *File, pos protocol.Position) (target, bool) {
 			return t, true
 		}
 	}
+	if ref := leaf.Parent(); ref.NumericKind() == psi.KindREFERENCE_EXPRESSION && ref.Parent().NumericKind() == psi.KindVALUE_ARGUMENT_NAME {
+		// A named argument: the parameter it names, of the call's callee.
+		p, pf, ok := namedParameter(a, af, ref)
+		if !ok {
+			return target{}, false
+		}
+		fa, ok := a.Result.Fact(analysis.ElementID{Snapshot: pf.Snapshot.ID(), Node: p.ID()})
+		if !ok || fa.Symbol == 0 {
+			return target{}, false
+		}
+		t.origin, t.node, t.fact = ref, p, fa
+		t.sym, _ = a.Result.Symbol(fa.Symbol)
+		return t, true
+	}
 	for n, depth := leaf.Parent(), 0; n.Valid() && depth < 4; n, depth = n.Parent(), depth+1 {
 		switch n.NumericKind() {
 		case psi.KindREFERENCE_EXPRESSION, psi.KindUSER_TYPE, psi.KindTYPE_REFERENCE, psi.KindNULLABLE_TYPE,

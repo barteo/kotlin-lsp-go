@@ -86,10 +86,12 @@ call hierarchy: greet (12, zoo) at animals.kt:21:10 [greet]
 references:
   animals.kt:21:37 [loud]
   animals.kt:23:16 [loud]
+  keeper.kt:10:35 [loud]
 prepare rename: animals.kt:21:37 [loud] "loud"
 rename:
   animals.kt:21:37 [loud]
   animals.kt:23:16 [loud]
+  keeper.kt:10:35 [loud]
 ==== keeper.kt
 == at 8:14 feedAll
 references:

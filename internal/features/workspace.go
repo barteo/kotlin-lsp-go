@@ -98,6 +98,16 @@ func fileLocal(a *Analysis, k Key) bool {
 	if !n.Valid() {
 		return false
 	}
+	if k.Kind == "parameter" {
+		// Its named arguments can be wherever its owner can be called.
+		if n = parameterOwner(n); !n.Valid() {
+			return true
+		}
+		if ctor := n.ChildKind(psi.KindPRIMARY_CONSTRUCTOR); n.NumericKind() == psi.KindCLASS &&
+			ctor.Valid() && hasModifier(ctor, psi.KindPRIVATE_KEYWORD) {
+			return true
+		}
+	}
 	for p, self := n, true; p.Valid(); p, self = p.Parent(), false {
 		switch p.NumericKind() {
 		case psi.KindPRIMARY_CONSTRUCTOR:

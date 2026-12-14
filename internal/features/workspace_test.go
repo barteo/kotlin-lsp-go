@@ -347,3 +347,138 @@ fun calls(b: Base, d: Derived, p: Plain) {
 		}
 	})
 }
+
+// TestNamedArgumentReferences checks that a parameter's named arguments
+// in other files are its references, found from its declaration and from
+// a named argument, which also goes to the parameter; and that the
+// parameters of a private or local function and of a private constructor
+// still don't search the workspace.
+func TestNamedArgumentReferences(t *testing.T) {
+	lib := stdlibLibrary(t)
+	dir := t.TempDir()
+	srcs := map[string]string{
+		"A.kt": `package p
+
+fun graph(axis: List<String>?, other: Int = 0) = axis?.size
+
+class Box(width: Int) {
+    val area = width * width
+}
+
+class Sealed private constructor(depth: Int) {
+    constructor() : this(depth = 1)
+}
+
+private fun hidden(p: Int) = p
+fun useHidden() = hidden(p = 1)
+
+fun outer(): Int {
+    fun inner(q: Int) = q
+    return inner(q = 2)
+}
+`,
+		"B.kt": `package p
+
+fun use() {
+    graph(axis = null)
+    graph(listOf("a"), other = 1)
+    Box(width = 3)
+}
+`,
+	}
+	for name, src := range srcs {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(src), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a, files := analyzeDir(t, lib, dir)
+	byName := map[string]*File{}
+	for _, f := range files {
+		byName[filepath.Base(f.Snapshot.Path())] = f
+	}
+	ctx := context.Background()
+	at := func(name, sub string, n int) (*File, protocol.Position) {
+		f := byName[name]
+		text, off := f.Mapper.Text(), -1
+		for i := 0; i <= n; i++ {
+			j := strings.Index(text[off+1:], sub)
+			if j < 0 {
+				t.Fatalf("no %q #%d in %s", sub, n, name)
+			}
+			off += 1 + j
+		}
+		return f, f.Mapper.Position(off)
+	}
+	where := func(locs []protocol.Location) []string {
+		var out []string
+		for _, l := range locs {
+			out = append(out, fmt.Sprintf("%s:%d:%d", filepath.Base(string(l.URI)), l.Range.Start.Line+1, l.Range.Start.Character+1))
+		}
+		return out
+	}
+	axis := []string{"A.kt:3:11", "A.kt:3:50", "B.kt:4:11"}
+	width := []string{"A.kt:5:11", "A.kt:6:16", "A.kt:6:24", "B.kt:6:9"}
+	for _, tc := range []struct {
+		name     string
+		file     string
+		sub      string
+		n        int
+		refs     []string   // where the references are, with the declaration
+		searches [][]string // the words searched, in order
+	}{
+		{"function's parameter", "A.kt", "axis", 0, axis, [][]string{{"axis"}}},
+		{"function's parameter at named argument", "B.kt", "axis", 0, axis, [][]string{{"axis"}}},
+		{"default parameter at named argument", "B.kt", "other", 0, []string{"A.kt:3:32", "B.kt:5:24"}, [][]string{{"other"}}},
+		{"constructor's parameter", "A.kt", "width", 0, width, [][]string{{"width"}}},
+		{"constructor's parameter at named argument", "B.kt", "width", 0, width, [][]string{{"width"}}},
+		{"private constructor's parameter", "A.kt", "depth", 0, []string{"A.kt:9:34", "A.kt:10:26"}, nil},
+		{"private function's parameter at named argument", "A.kt", "p = 1", 0, []string{"A.kt:13:20", "A.kt:13:30", "A.kt:14:26"}, nil},
+		{"local function's parameter at named argument", "A.kt", "q = 2", 0, []string{"A.kt:17:15", "A.kt:17:25", "A.kt:18:18"}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &countingSearcher{Searcher: oneModule{a, files}}
+			f, p := at(tc.file, tc.sub, tc.n)
+			locs, err := References(ctx, s, a, f, p, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := where(locs); !slices.Equal(got, tc.refs) {
+				t.Errorf("references: got %v, want %v", got, tc.refs)
+			}
+			if !slices.EqualFunc(s.searches, tc.searches, slices.Equal) {
+				t.Errorf("searches: got %v, want %v", s.searches, tc.searches)
+			}
+		})
+	}
+	t.Run("definition", func(t *testing.T) {
+		f, p := at("B.kt", "width", 0)
+		links := Definition(ctx, a, f, p)
+		if len(links) != 1 || filepath.Base(string(links[0].TargetURI)) != "A.kt" || links[0].TargetSelectionRange.Start != (protocol.Position{Line: 4, Character: 10}) {
+			t.Fatalf("definition: %+v", links)
+		}
+		if origin := links[0].OriginSelectionRange; origin == nil || origin.Start != p {
+			t.Errorf("origin: %+v, want at %v", origin, p)
+		}
+	})
+	t.Run("rename at named argument", func(t *testing.T) {
+		s := oneModule{a, files}
+		f, p := at("B.kt", "axis", 0)
+		if pr, err := PrepareRename(a, f, p); err != nil || pr == nil || pr.Placeholder != "axis" {
+			t.Fatalf("prepare rename: %+v %v", pr, err)
+		}
+		edit, err := Rename(ctx, s, a, f, p, "xAxis")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for uri, edits := range edit.Changes {
+			for _, e := range edits {
+				got = append(got, fmt.Sprintf("%s:%d:%d", filepath.Base(string(uri)), e.Range.Start.Line+1, e.Range.Start.Character+1))
+			}
+		}
+		slices.Sort(got)
+		if !slices.Equal(got, axis) {
+			t.Errorf("rename edits: got %v, want %v", got, axis)
+		}
+	})
+}

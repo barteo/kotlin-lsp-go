@@ -41,9 +41,11 @@ type Key struct {
 // Valid reports whether k names a declaration.
 func (k Key) Valid() bool { return k.Path != "" || k.Lib != "" }
 
-// Local reports whether only its own file can refer to the declaration.
+// Local reports whether only its own file can refer to the declaration:
+// a local, or a parameter that no named argument can name from another
+// file, as a lambda's, whose owner is unknown.
 func (k Key) Local() bool {
-	return k.Kind == "local" || k.Kind == "parameter" && k.Path != "" || strings.HasPrefix(k.Lib, "local#")
+	return k.Kind == "local" || k.Kind == "parameter" && k.Path != "" && k.Owner < 0 || strings.HasPrefix(k.Lib, "local#")
 }
 
 // Source reports whether the declaration is in the sources.
@@ -305,18 +307,45 @@ func Occurrences(a *Analysis, f *File, k Key) []Occurrence {
 // namedArgumentOf reports whether the named argument ref names the
 // parameter k: whether its call's callee is the parameter's owner.
 func namedArgumentOf(a *Analysis, af *File, ref psi.NodeRef, k Key) bool {
+	df, dn, ok := argumentCallee(a, af, ref)
+	return ok && df.Snapshot.Path() == k.Path && dn.Range().Start == k.Owner
+}
+
+// argumentCallee returns the declaration, in the sources, of the callee
+// of the call whose named argument's name is ref.
+func argumentCallee(a *Analysis, af *File, ref psi.NodeRef) (*File, psi.NodeRef, bool) {
 	call := ref.Parent()
 	for call.Valid() && call.NumericKind() != psi.KindCALL_EXPRESSION && call.NumericKind() != psi.KindSUPER_TYPE_CALL_ENTRY &&
 		call.NumericKind() != psi.KindCONSTRUCTOR_DELEGATION_CALL && call.NumericKind() != psi.KindANNOTATION_ENTRY {
 		call = call.Parent()
 	}
 	if !call.Valid() {
-		return false
+		return nil, psi.NodeRef{}, false
 	}
 	fa, ok := a.Result.Fact(analysis.ElementID{Snapshot: af.Snapshot.ID(), Node: call.ID()})
 	if !ok || fa.Call == nil || fa.Call.Declaration == nil {
-		return false
+		return nil, psi.NodeRef{}, false
 	}
-	df, dn, ok := a.Node(*fa.Call.Declaration)
-	return ok && df.Snapshot.Path() == k.Path && dn.Range().Start == k.Owner
+	return a.Node(*fa.Call.Declaration)
+}
+
+// namedParameter returns the parameter, and its file, that the named
+// argument ref names, if its callee is in the sources.
+func namedParameter(a *Analysis, af *File, ref psi.NodeRef) (psi.NodeRef, *File, bool) {
+	df, dn, ok := argumentCallee(a, af, ref)
+	if !ok {
+		return psi.NodeRef{}, nil, false
+	}
+	if dn.NumericKind() == psi.KindCLASS {
+		if dn = dn.ChildKind(psi.KindPRIMARY_CONSTRUCTOR); !dn.Valid() {
+			return psi.NodeRef{}, nil, false
+		}
+	}
+	name := strings.Trim(ref.Name(), "`")
+	for _, p := range dn.Parameters() {
+		if id := p.NameIdentifier(); id.Valid() && strings.Trim(id.Text(), "`") == name {
+			return p, df, true
+		}
+	}
+	return psi.NodeRef{}, nil, false
 }
