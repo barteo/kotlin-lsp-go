@@ -347,3 +347,155 @@ fun calls(b: Base, d: Derived, p: Plain) {
 		}
 	})
 }
+
+// TestEnumEntryReferences checks that an enum entry, whose symbol the
+// compiler gives no declaration, is found, gone to and renamed as a
+// declaration in the sources: from its declaration and from its uses,
+// qualified, imported or in a when, and with a body; and that a private
+// enum's entries still don't search the workspace.
+func TestEnumEntryReferences(t *testing.T) {
+	lib := stdlibLibrary(t)
+	dir := t.TempDir()
+	srcs := map[string]string{
+		"A.kt": `package p
+
+enum class Color {
+    LIGHT,
+    DARK
+}
+
+enum class Level(val n: Int) {
+    LOW(1),
+    HIGH(2) {
+        override fun toString() = "high"
+    }
+}
+
+private enum class Hidden { ONE }
+fun h() = Hidden.ONE
+`,
+		"B.kt": `package p
+
+fun f(c: Color) = when (c) {
+    Color.LIGHT -> 1
+    else -> 2
+}
+val x = Color.LIGHT
+val top = Level.HIGH
+`,
+		"C.kt": `package q
+
+import p.Color.LIGHT
+
+val y = LIGHT
+`,
+	}
+	for name, src := range srcs {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(src), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a, files := analyzeDir(t, lib, dir)
+	byName := map[string]*File{}
+	for _, f := range files {
+		byName[filepath.Base(f.Snapshot.Path())] = f
+	}
+	ctx := context.Background()
+	at := func(name, sub string, n int) (*File, protocol.Position) {
+		f := byName[name]
+		text, off := f.Mapper.Text(), -1
+		for i := 0; i <= n; i++ {
+			j := strings.Index(text[off+1:], sub)
+			if j < 0 {
+				t.Fatalf("no %q #%d in %s", sub, n, name)
+			}
+			off += 1 + j
+		}
+		return f, f.Mapper.Position(off)
+	}
+	where := func(locs []protocol.Location) []string {
+		var out []string
+		for _, l := range locs {
+			out = append(out, fmt.Sprintf("%s:%d:%d", filepath.Base(string(l.URI)), l.Range.Start.Line+1, l.Range.Start.Character+1))
+		}
+		return out
+	}
+	light := []string{"A.kt:4:5", "B.kt:4:11", "B.kt:7:15", "C.kt:3:16", "C.kt:5:9"}
+	high := []string{"A.kt:10:5", "B.kt:8:17"}
+	one := []string{"A.kt:15:29", "A.kt:16:18"}
+	for _, tc := range []struct {
+		name     string
+		file     string
+		sub      string
+		n        int
+		refs     []string   // where the references are, with the declaration
+		searches [][]string // the words searched, in order
+	}{
+		{"entry", "A.kt", "LIGHT", 0, light, [][]string{{"LIGHT"}}},
+		{"entry at qualified use", "B.kt", "LIGHT", 1, light, [][]string{{"LIGHT"}}},
+		{"entry at when branch", "B.kt", "LIGHT", 0, light, [][]string{{"LIGHT"}}},
+		{"entry at imported use", "C.kt", "LIGHT", 1, light, [][]string{{"LIGHT"}}},
+		{"entry with a body", "A.kt", "HIGH", 0, high, [][]string{{"HIGH"}}},
+		{"entry with a body at use", "B.kt", "HIGH", 0, high, [][]string{{"HIGH"}}},
+		{"private enum's entry", "A.kt", "ONE", 0, one, nil},
+		{"private enum's entry at use", "A.kt", "ONE", 1, one, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &countingSearcher{Searcher: oneModule{a, files}}
+			f, p := at(tc.file, tc.sub, tc.n)
+			locs, err := References(ctx, s, a, f, p, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := where(locs); !slices.Equal(got, tc.refs) {
+				t.Errorf("references: got %v, want %v", got, tc.refs)
+			}
+			if !slices.EqualFunc(s.searches, tc.searches, slices.Equal) {
+				t.Errorf("searches: got %v, want %v", s.searches, tc.searches)
+			}
+		})
+	}
+	t.Run("definition", func(t *testing.T) {
+		for _, use := range []struct {
+			file string
+			n    int
+		}{{"B.kt", 1}, {"C.kt", 1}, {"A.kt", 0}} {
+			f, p := at(use.file, "LIGHT", use.n)
+			links := Definition(ctx, a, f, p)
+			if len(links) != 1 || filepath.Base(string(links[0].TargetURI)) != "A.kt" || links[0].TargetSelectionRange.Start != (protocol.Position{Line: 3, Character: 4}) {
+				t.Errorf("definition at %s #%d: %+v", use.file, use.n, links)
+			}
+		}
+	})
+	t.Run("hover", func(t *testing.T) {
+		for _, use := range []struct {
+			file string
+			n    int
+		}{{"A.kt", 0}, {"B.kt", 1}} {
+			f, p := at(use.file, "LIGHT", use.n)
+			if h := Hover(ctx, a, f, p); h == nil || !strings.Contains(h.Contents.Value, "LIGHT") {
+				t.Errorf("hover at %s #%d: %+v", use.file, use.n, h)
+			}
+		}
+	})
+	t.Run("rename at declaration", func(t *testing.T) {
+		f, p := at("A.kt", "LIGHT", 0)
+		if pr, err := PrepareRename(a, f, p); err != nil || pr == nil || pr.Placeholder != "LIGHT" {
+			t.Fatalf("prepare rename: %+v %v", pr, err)
+		}
+		edit, err := Rename(ctx, oneModule{a, files}, a, f, p, "BRIGHT")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for uri, edits := range edit.Changes {
+			for _, e := range edits {
+				got = append(got, fmt.Sprintf("%s:%d:%d", filepath.Base(string(uri)), e.Range.Start.Line+1, e.Range.Start.Character+1))
+			}
+		}
+		slices.Sort(got)
+		if !slices.Equal(got, light) {
+			t.Errorf("rename edits: got %v, want %v", got, light)
+		}
+	})
+}
