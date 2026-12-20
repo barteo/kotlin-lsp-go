@@ -36,7 +36,7 @@ func (f *File) Names() *Names {
 }
 
 func names(f *File) *Names {
-	text := f.Snapshot.Source()
+	text := f.Mapper.Text()
 	n := &Names{Words: words(text, nil)}
 	if filepath.Ext(f.Snapshot.Path()) == ".java" {
 		n.Declares = javaDeclares(text)
