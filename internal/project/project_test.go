@@ -172,6 +172,74 @@ func TestFromGradle(t *testing.T) {
 	}
 }
 
+// TestFromGradleProjectDependencies links the projects the init script
+// lists, though their jars aren't on the class path: an Android module's
+// class path leaves out a JVM module's jar that isn't built. An Android
+// module's variant uses the same variant of another, and its unit tests
+// the variant they test, whose jar is a friend path.
+func TestFromGradleProjectDependencies(t *testing.T) {
+	gm := &gradleModel{
+		Modules: []gradleModule{
+			{Project: ":ui", ProjectDir: "/w/ui", Task: "compileDemoDebugKotlin",
+				Sources: []string{"/w/ui/src/main/kotlin/U.kt"}, ProjectDependencies: []string{":model", ":design"}},
+			{Project: ":ui", ProjectDir: "/w/ui", Task: "compileProdDebugKotlin", Sources: []string{"/w/ui/src/main/kotlin/U.kt"}},
+			{Project: ":ui", ProjectDir: "/w/ui", Task: "compileDemoDebugUnitTestKotlin",
+				Sources:     []string{"/w/ui/src/test/kotlin/UT.kt"},
+				ClassPath:   []string{"/w/design/build/intermediates/compile_library_classes_jar/demoDebug/classes.jar"},
+				FriendPaths: []string{"/w/ui/build/intermediates/compile_library_classes_jar/demoDebug/classes.jar"}},
+			{Project: ":model", ProjectDir: "/w/model", Task: "compileKotlin", Sources: []string{"/w/model/src/main/kotlin/M.kt"}},
+			{Project: ":model", ProjectDir: "/w/model", Task: "compileTestKotlin", Sources: []string{"/w/model/src/test/kotlin/MT.kt"}},
+			{Project: ":design", ProjectDir: "/w/design", Task: "compileProdDebugKotlin", Sources: []string{"/w/design/src/main/kotlin/D.kt"}},
+			{Project: ":design", ProjectDir: "/w/design", Task: "compileDemoDebugKotlin", Sources: []string{"/w/design/src/main/kotlin/D.kt"}},
+		},
+	}
+	w := fromGradle("/w", gm)
+	for id, want := range map[string][]string{
+		":ui:demoDebug":         {":model:main", ":design:demoDebug"},
+		":ui:demoDebugUnitTest": {":design:demoDebug", ":ui:demoDebug"},
+	} {
+		if m := w.ByID(id); m == nil || !slices.Equal(m.DependsOn, want) {
+			t.Errorf("%s depends on %v, want %v", id, m.DependsOn, want)
+		}
+	}
+}
+
+// TestFromGradleOneVariant keeps an Android project's first debug variant
+// and its tests and test fixtures, not those of its other flavors, which
+// would analyze the same sources once per flavor.
+func TestFromGradleOneVariant(t *testing.T) {
+	var mods []gradleModule
+	for _, flavor := range []string{"Wasabi", "Jalapeno", "Vanilla"} {
+		for _, suffix := range []string{"AndroidTest", "", "UnitTest"} {
+			mods = append(mods, gradleModule{Project: ":app", ProjectDir: "/w/app",
+				Task:    "compile" + flavor + "Debug" + suffix + "Kotlin",
+				Sources: []string{"/w/app/src/" + strings.ToLower(flavor) + suffix + "/kotlin/A.kt"}})
+		}
+		mods = append(mods, gradleModule{Project: ":app", ProjectDir: "/w/app",
+			Task: "compile" + flavor + "ReleaseKotlin", Sources: []string{"/w/app/src/main/kotlin/A.kt"}})
+	}
+	mods = append(mods,
+		gradleModule{Project: ":lib", ProjectDir: "/w/lib", Task: "compileDebugKotlin",
+			Sources: []string{"/w/lib/src/main/kotlin/L.kt"}},
+		gradleModule{Project: ":lib", ProjectDir: "/w/lib", Task: "compileDebugTestFixturesKotlin",
+			Sources: []string{"/w/lib/src/testFixtures/kotlin/F.kt"}},
+		gradleModule{Project: ":lib", ProjectDir: "/w/lib", Task: "compileDebugUnitTestKotlin",
+			Sources: []string{"/w/lib/src/test/kotlin/LT.kt"}},
+		gradleModule{Project: ":lib", ProjectDir: "/w/lib", Task: "compileReleaseKotlin",
+			Sources: []string{"/w/lib/src/main/kotlin/L.kt"}},
+	)
+	w := fromGradle("/w", &gradleModel{Modules: mods})
+	var ids []string
+	for _, m := range w.Modules {
+		ids = append(ids, m.ID)
+	}
+	want := []string{":app:jalapenoDebug", ":lib:debug",
+		":app:jalapenoDebugAndroidTest", ":app:jalapenoDebugUnitTest", ":lib:debugTestFixtures", ":lib:debugUnitTest"}
+	if !slices.Equal(ids, want) {
+		t.Fatalf("modules %v, want %v", ids, want)
+	}
+}
+
 func TestCache(t *testing.T) {
 	root, cache := t.TempDir(), t.TempDir()
 	write(t, root, map[string]string{"settings.gradle.kts": "rootProject.name = \"x\"\n", "src/main/kotlin/A.kt": ""})
