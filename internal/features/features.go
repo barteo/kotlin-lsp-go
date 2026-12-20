@@ -8,6 +8,7 @@
 package features
 
 import (
+	"path/filepath"
 	"strings"
 	"sync"
 
@@ -15,7 +16,8 @@ import (
 	"github.com/barteo/kotlin-lsp-go/internal/protocol"
 )
 
-// File is a parsed document.
+// File is a parsed document. A Java file's Snapshot is empty, and its text
+// is the Mapper's.
 type File struct {
 	URI      protocol.DocumentURI
 	Snapshot *psi.Snapshot
@@ -25,9 +27,15 @@ type File struct {
 	names     *Names
 }
 
-// NewFile parses text as the file at path, mapping positions in enc.
+// NewFile parses text as the file at path, mapping positions in enc. It
+// doesn't parse a Java file: kc reads Java sources as text, and Java
+// parsed as Kotlin can take time and memory exponential in its length.
 func NewFile(uri protocol.DocumentURI, path, text, enc string) *File {
-	return &File{URI: uri, Snapshot: psi.Parse(path, text), Mapper: protocol.NewMapper(text, enc)}
+	parsed := text
+	if filepath.Ext(path) == ".java" {
+		parsed = ""
+	}
+	return &File{URI: uri, Snapshot: psi.Parse(path, parsed), Mapper: protocol.NewMapper(text, enc)}
 }
 
 // Range returns the LSP range of a node.

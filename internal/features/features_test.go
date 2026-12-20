@@ -5,8 +5,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/barteo/kotlin-lsp-go/internal/protocol"
 )
@@ -181,4 +183,30 @@ func diff(want, got string) string {
 		}
 	}
 	return b.String()
+}
+
+// TestNewFileJava checks that a Java file isn't parsed as Kotlin. In this
+// enum, as in FluxC's actions, each "X.class" starts a Kotlin local class
+// whose modifiers take the next entry's annotation: kc's parser took time
+// and memory doubling with each entry, and kcls tens of gigabytes.
+func TestNewFileJava(t *testing.T) {
+	text := "package a;\n\npublic enum Action {\n" +
+		strings.Repeat("    @A(payloadType = Payload.class)\n    ENTRY,\n", 32) + "}\n"
+	done := make(chan *File)
+	go func() { done <- parse("/w/Action.java", text) }()
+	var f *File
+	select {
+	case f = <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("NewFile parses the Java file as Kotlin")
+	}
+	if f.Snapshot.RootNode().Text() != "" || f.Snapshot.Path() != "/w/Action.java" {
+		t.Errorf("Java file parsed as Kotlin: %d bytes at %s", len(f.Snapshot.RootNode().Text()), f.Snapshot.Path())
+	}
+	if f.Mapper.Text() != text {
+		t.Error("Mapper doesn't have the Java text")
+	}
+	if n := f.Names(); !slices.Contains(n.Declares, "Action") {
+		t.Errorf("Java declares %v, want Action among them", n.Declares)
+	}
 }
