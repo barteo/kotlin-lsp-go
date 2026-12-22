@@ -19,18 +19,27 @@ func SnapToDeclaration(f *File, pos protocol.Position) protocol.Position {
 			return pos
 		}
 	}
+	if p, ok := DeclarationOn(f, pos.Line); ok {
+		return p
+	}
+	return pos
+}
+
+// DeclarationOn returns the position of the name declared on a line of f,
+// parameters aside, if there is exactly one.
+func DeclarationOn(f *File, line uint32) (protocol.Position, bool) {
 	var on []protocol.Position
 	psi.WalkNodes(f.Snapshot.RootNode(), func(n psi.NodeRef) bool {
 		if n.IsLeaf() {
 			return false
 		}
 		r := f.Range(n)
-		if r.End.Line < pos.Line || r.Start.Line > pos.Line {
+		if r.End.Line < line || r.Start.Line > line {
 			return false
 		}
 		if k := n.NumericKind(); (isDeclaration(n) || k == psi.KindENUM_ENTRY) && k != psi.KindVALUE_PARAMETER && k != psi.KindTYPE_PARAMETER {
 			if id := n.NameIdentifier(); id.Valid() {
-				if p := f.Range(id).Start; p.Line == pos.Line {
+				if p := f.Range(id).Start; p.Line == line {
 					on = append(on, p)
 				}
 			}
@@ -38,7 +47,7 @@ func SnapToDeclaration(f *File, pos protocol.Position) protocol.Position {
 		return true
 	})
 	if len(on) != 1 {
-		return pos
+		return protocol.Position{}, false
 	}
-	return on[0]
+	return on[0], true
 }

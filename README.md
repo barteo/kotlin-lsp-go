@@ -12,6 +12,7 @@ binary that starts in milliseconds and needs no JVM.
 go install github.com/barteo/kotlin-lsp-go/cmd/kcls@latest
 kcls                  # LSP on stdin and stdout
 kcls -listen :9999    # LSP on TCP
+kcls refs Cart.total  # one answer, without a client
 ```
 
 - **VS Code:** the *Kotlin (kcls)* extension, from the VS Code
@@ -20,6 +21,8 @@ kcls -listen :9999    # LSP on TCP
   `/plugin install kcls@kotlin-lsp-go`: [editors/claude-code](editors/claude-code/README.md).
 - **Other editors:** run `kcls` as a stdio language server for `.kt` and
   `.kts` files.
+- **The command line:** `kcls refs`, `def`, `check` and others
+  [answer one question](docs/lsp.md#ask-from-the-command-line).
 
 [docs/lsp.md](docs/lsp.md) lists what it does, how projects are
 imported (Gradle, Maven, `kcls.json`), how fast it is, and what comes

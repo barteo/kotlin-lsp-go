@@ -34,6 +34,9 @@ type Options struct {
 	CacheDir string
 	// NoImport never runs Gradle.
 	NoImport bool
+	// OneShot and OnSkipped are the engine's.
+	OneShot   bool
+	OnSkipped func(module string, err error)
 	// KC is the kc binary that compiles what run lenses run; empty to
 	// look for it.
 	KC string
@@ -95,17 +98,9 @@ type Server struct {
 // stream ends. It returns the exit code the process should exit with: 0
 // after shutdown and exit, 1 otherwise, as the protocol says.
 func Serve(ctx context.Context, r io.Reader, w io.Writer, opts Options) int {
-	s := &Server{opts: opts, logf: opts.Logf, exit: make(chan struct{}), ready: make(chan struct{}), pending: map[protocol.DocumentURI]*time.Timer{}}
-	if s.logf == nil {
-		s.logf = func(string, ...any) {}
-	}
-	if s.opts.DiagnosticsDelay == 0 {
-		s.opts.DiagnosticsDelay = 50 * time.Millisecond
-	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	s.ctx = ctx
-	s.conn = jsonrpc.NewConn(r, w, s.handle, s.logf)
+	s := newServer(ctx, r, w, opts)
 	done := make(chan error, 1)
 	go func() { done <- s.conn.Run(ctx) }()
 	select {
@@ -125,6 +120,20 @@ func Serve(ctx context.Context, r io.Reader, w io.Writer, opts Options) int {
 		return 0
 	}
 	return 1
+}
+
+// newServer returns a server of a client on r and w until ctx is done.
+func newServer(ctx context.Context, r io.Reader, w io.Writer, opts Options) *Server {
+	s := &Server{opts: opts, logf: opts.Logf, exit: make(chan struct{}), ready: make(chan struct{}), pending: map[protocol.DocumentURI]*time.Timer{}}
+	if s.logf == nil {
+		s.logf = func(string, ...any) {}
+	}
+	if s.opts.DiagnosticsDelay == 0 {
+		s.opts.DiagnosticsDelay = 50 * time.Millisecond
+	}
+	s.ctx = ctx
+	s.conn = jsonrpc.NewConn(r, w, s.handle, s.logf)
+	return s
 }
 
 // handle dispatches a request or notification.
@@ -434,12 +443,14 @@ func (s *Server) initialize(p *protocol.InitializeParams) *protocol.InitializeRe
 	s.logf("initialize: %s, encoding %s, roots %v, pull diagnostics %v", client, enc, s.roots, s.pullDiagnostics)
 	s.state = running
 	s.eng = engine.New(engine.Options{
-		Files:    s.docs,
-		Logf:     s.logf,
-		CacheDir: s.opts.CacheDir,
-		NoImport: s.opts.NoImport,
-		Progress: s.progress,
-		OnModel:  s.modelChanged,
+		Files:     s.docs,
+		Logf:      s.logf,
+		CacheDir:  s.opts.CacheDir,
+		NoImport:  s.opts.NoImport,
+		Progress:  s.progress,
+		OnModel:   s.modelChanged,
+		OnSkipped: s.opts.OnSkipped,
+		OneShot:   s.opts.OneShot,
 	})
 	for _, r := range s.roots {
 		s.eng.AddRoot(r)

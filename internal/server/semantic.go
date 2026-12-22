@@ -90,6 +90,12 @@ func (s *Server) diagnostics(ctx context.Context, uri protocol.DocumentURI, vers
 		s.logf("analysis of %s: %v", uri, err)
 		a = nil // syntax errors still
 	}
+	return s.diagnosticsOf(a, f), nil
+}
+
+// diagnosticsOf returns the diagnostics of f, whose analysis is a, nil
+// for its syntax errors only.
+func (s *Server) diagnosticsOf(a *features.Analysis, f *features.File) []protocol.Diagnostic {
 	diags := features.Diagnostics(a, f)
 	if set := s.eng.UnsupportedSourceSet(f.Snapshot.Path()); set != "" {
 		at := f.Range(f.Snapshot.RootNode())
@@ -102,7 +108,7 @@ func (s *Server) diagnostics(ctx context.Context, uri protocol.DocumentURI, vers
 			Message: "kcls analyzes the build's Kotlin/JVM compilations, and none compiles the source set " + set + ": this file is analyzed on its own, against the JDK and the standard library",
 		}}, diags...)
 	}
-	return diags, nil
+	return diags
 }
 
 // publishDiagnostics publishes the diagnostics of the open document at

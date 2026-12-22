@@ -1,9 +1,11 @@
 // Command kcls is the Kotlin language server built on kc.
 //
 //	kcls [-stdio] [-listen addr] [-log file] [-version]
+//	kcls command [flags] [arguments]
 //
 // It speaks the Language Server Protocol on stdin and stdout, or on a TCP
-// address with -listen. See docs/lsp.md.
+// address with -listen. With a command, as in kcls refs Cart.total, it
+// answers one question and exits. See docs/lsp.md.
 package main
 
 import (

@@ -57,12 +57,18 @@ func newSymbolIndex() *symbolIndex {
 // the query has an upper-case letter, it leaves out the names that differ
 // in case: whoever writes that knows the name.
 //
+// A query with a dot, as Cart.total or shop.Cart.total, finds the
+// declarations its last name matches in the class or package, or on the
+// extensions' receiver, that the rest names (symbolQuery.in).
+//
 // Until the sources are parsed (Warm), it searches their text for the
 // query, as grep does, and parses only the files that have it, which
 // finds the same if that is enough.
 func (e *Engine) WorkspaceSymbols(ctx context.Context, query string) ([]protocol.SymbolInformation, error) {
 	defer e.foreground()()
 	mods := e.allModules()
+	q := newSymbolQuery(query)
+	query = q.name
 	cased := strings.ToLower(query) != query
 	e.viewMu.Lock()
 	parsed := e.view != nil
@@ -84,11 +90,11 @@ func (e *Engine) WorkspaceSymbols(ctx context.Context, query string) ([]protocol
 			return files
 		}
 		if cased {
-			ms = e.matches(with(strings.Contains), query, features.PrefixScore)
+			ms = e.matches(with(strings.Contains), q, features.PrefixScore)
 			found = exact(ms)
 		}
 		if !found {
-			ms = e.matches(with(containsFold), query, features.PrefixScore)
+			ms = e.matches(with(containsFold), q, features.PrefixScore)
 			found = enough(ms, query)
 		}
 	}
@@ -98,8 +104,8 @@ func (e *Engine) WorkspaceSymbols(ctx context.Context, query string) ([]protocol
 			return nil, err
 		}
 		files := slices.Collect(maps.Values(v.files))
-		if ms = e.matches(files, query, features.PrefixScore); !enough(ms, query) {
-			ms = e.matches(files, query, features.MatchScore)
+		if ms = e.matches(files, q, features.PrefixScore); !enough(ms, query) {
+			ms = e.matches(files, q, features.MatchScore)
 		}
 	}
 	if ctx.Err() != nil {
@@ -113,13 +119,45 @@ func (e *Engine) WorkspaceSymbols(ctx context.Context, query string) ([]protocol
 		if enough(ms, query) {
 			score = features.PrefixScore
 		}
-		ms = append(ms, e.librarySymbols(ctx, mods, query, score)...)
+		ms = append(ms, e.librarySymbols(ctx, mods, q, score)...)
 	}
 	return features.BestMatches(ms, symbolLimit), nil
 }
 
+// symbolQuery is a workspace query: a name, and what it is declared in,
+// if the query says.
+type symbolQuery struct {
+	name  string
+	owner string // "" for any
+}
+
+func newSymbolQuery(query string) symbolQuery {
+	i := strings.LastIndexByte(query, '.')
+	return symbolQuery{name: query[i+1:], owner: query[:max(i, 0)]}
+}
+
+// in reports whether a symbol called name, with an extension's receiver,
+// in container is one of the query's owner: the owner is the container's
+// qualified name or its end (Cart, shop.Cart), or that of the class whose
+// companion object is the container, or the receiver's class.
+func (q symbolQuery) in(container, name string) bool {
+	if q.owner == "" {
+		return true
+	}
+	ends := func(s string) bool { return s == q.owner || strings.HasSuffix(s, "."+q.owner) }
+	if ends(container) || ends(strings.TrimSuffix(container, ".Companion")) {
+		return true
+	}
+	i := strings.LastIndexByte(name, '.')
+	if i < 0 {
+		return false
+	}
+	receiver, _, _ := strings.Cut(strings.TrimSuffix(name[:i], "?"), "<")
+	return ends(receiver)
+}
+
 // matches returns the declarations in files whose names score.
-func (e *Engine) matches(files []*features.File, query string, score func(query, name string) (int, bool)) []features.Match {
+func (e *Engine) matches(files []*features.File, query symbolQuery, score func(query, name string) (int, bool)) []features.Match {
 	found := make([][]features.Match, len(files))
 	each(len(files), func(i int) {
 		if files[i] == nil {
@@ -129,7 +167,7 @@ func (e *Engine) matches(files []*features.File, query string, score func(query,
 			if s.Kind == protocol.SymbolConstructor {
 				continue
 			}
-			if n, ok := score(query, simpleName(s)); ok {
+			if n, ok := score(query.name, simpleName(s)); ok && query.in(s.ContainerName, s.Name) {
 				found[i] = append(found[i], features.Match{Symbol: s, Score: n})
 			}
 		}
@@ -230,7 +268,7 @@ func (e *Engine) fileSymbols(f *features.File) []protocol.SymbolInformation {
 // simple names score, located in their sources, but for those that only
 // have the query's letters somewhere: most queries are in some of the
 // thousands of names that way.
-func (e *Engine) librarySymbols(ctx context.Context, mods []*module, query string, score func(query, name string) (int, bool)) []features.Match {
+func (e *Engine) librarySymbols(ctx context.Context, mods []*module, query symbolQuery, score func(query, name string) (int, bool)) []features.Match {
 	type cand struct {
 		bin   string
 		score int
@@ -253,8 +291,8 @@ func (e *Engine) librarySymbols(ctx context.Context, mods []*module, query strin
 				if seen[bin] {
 					continue
 				}
-				simple := bin[strings.LastIndexByte(bin, '/')+1:]
-				if n, ok := score(query, simple); ok && n >= 200 {
+				i := strings.LastIndexByte(bin, '/')
+				if n, ok := score(query.name, bin[i+1:]); ok && n >= 200 && query.in(strings.ReplaceAll(bin[:max(i, 0)], "/", "."), "") {
 					seen[bin] = true
 					cands = append(cands, cand{bin, n - 50, m}) // sources first
 				}

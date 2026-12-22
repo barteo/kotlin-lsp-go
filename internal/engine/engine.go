@@ -50,6 +50,13 @@ type Options struct {
 	// OnModel is called when a workspace's model changes, as after an
 	// import, with the import's error if it failed.
 	OnModel func(root string, err error)
+	// OnSkipped is called when a search leaves out a module, because its
+	// analysis failed: the search's result lacks what is there.
+	OnSkipped func(module string, err error)
+	// OneShot does nothing in the background for later requests, for a
+	// process that answers one: no kept analysis is brought up to date or
+	// completed.
+	OneShot bool
 	// Jobs is how many goroutines an analysis uses; 0 means GOMAXPROCS.
 	Jobs int
 	// SourcesTTL is how long a module's list of source files is trusted
@@ -98,6 +105,7 @@ type root struct {
 	ws          *project.Workspace
 	provisional bool          // a folder model while the first import runs
 	importing   chan struct{} // closed when the running import ends; nil if none
+	importErr   error         // the last import's
 	cancel      context.CancelFunc
 	modules     map[string]*module
 }
@@ -271,7 +279,7 @@ func (e *Engine) startImport(r *root) {
 		e.mu.Lock()
 		superseded := r.importing != done
 		if !superseded {
-			r.importing, r.cancel = nil, nil
+			r.importing, r.cancel, r.importErr = nil, nil, err
 			if err == nil {
 				closeModules(r.modules)
 				r.ws, r.modules = ws, map[string]*module{}
@@ -401,6 +409,48 @@ func (e *Engine) Busy() bool {
 	return false
 }
 
+// Imported waits until no workspace's model is being imported, and
+// returns the errors of the last imports.
+func (e *Engine) Imported(ctx context.Context) error {
+	for {
+		e.mu.Lock()
+		var wait chan struct{}
+		var errs []error
+		for _, r := range e.roots {
+			if r.importing != nil {
+				wait = r.importing
+			}
+			errs = append(errs, r.importErr)
+		}
+		e.mu.Unlock()
+		if wait == nil {
+			return errors.Join(errs...)
+		}
+		select {
+		case <-wait:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+// Sources returns each module's own source files.
+func (e *Engine) Sources() [][]string {
+	var out [][]string
+	for _, m := range e.allModules() {
+		out = append(out, m.ownSources())
+	}
+	return out
+}
+
+// skipped reports that a search leaves out m.
+func (e *Engine) skipped(m *module, err error) {
+	e.logf("engine: search in %s: %v", m.pm.ID, err)
+	if e.opts.OnSkipped != nil {
+		e.opts.OnSkipped(m.pm.ID, err)
+	}
+}
+
 // IsLibrarySource reports whether path is a library source the engine
 // extracted from a sources jar, which is not analyzed.
 func (e *Engine) IsLibrarySource(path string) bool {
@@ -420,6 +470,30 @@ func (e *Engine) Analyze(ctx context.Context, path string) (*features.Analysis, 
 		return nil, err
 	}
 	return m.analyze(ctx, path)
+}
+
+// Check returns an analysis with the diagnostics of the files at paths,
+// Kotlin files of one module, for which it checks no other file unless
+// they are most of the module's. It isn't kept.
+func (e *Engine) Check(ctx context.Context, paths []string) (*features.Analysis, error) {
+	m, err := e.module(ctx, paths[0])
+	if err != nil {
+		return nil, err
+	}
+	files, own, err := m.files(paths[0])
+	if err != nil {
+		return nil, err
+	}
+	var check map[string]bool // nil for all
+	if 2*len(paths) <= len(own) {
+		check = map[string]bool{}
+		for _, p := range paths {
+			check[p] = true
+		}
+	}
+	a, err := m.run(ctx, files, own, nil, check, true)
+	m.release()
+	return a, err
 }
 
 // analyzable returns an error if the file at path isn't analyzed.
@@ -598,5 +672,5 @@ func (e *Engine) Complete(ctx context.Context, f *features.File, c *analysis.Com
 			files[i] = f
 		}
 	}
-	return m.run(ctx, files, own, c, nil)
+	return m.run(ctx, files, own, c, nil, false)
 }

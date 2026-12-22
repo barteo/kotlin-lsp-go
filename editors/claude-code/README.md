@@ -52,6 +52,24 @@ seconds.
 - References are those in Kotlin files. Comments, strings, resources and
   the code of Java files still take a text search.
 
+## Without the LSP tool
+
+Claude Code's cloud sessions don't offer the LSP tool. There, `kcls`
+[answers from the command line](../../docs/lsp.md#ask-from-the-command-line).
+Install it in the environment's setup script, and tell Claude about it in
+the project's `CLAUDE.md`:
+
+```markdown
+- Kotlin: `kcls refs Cart.total` finds references, `kcls def
+  File.kt:12:name` a declaration, `kcls callers`, `impl`, `hover` and
+  `symbols` more (`kcls -h`). Prefer them to a text search, but for Java
+  code, comments and strings.
+- After an edit, run `kcls check` on the changed files, and on everything
+  before the build.
+```
+
+## If it doesn't start
+
 If Claude Code can't start the server, `/plugin` shows
 `Executable not found in $PATH: "kcls"`; `claude --debug` logs the
 server's start and its stderr.

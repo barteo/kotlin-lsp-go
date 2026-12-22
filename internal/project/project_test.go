@@ -349,3 +349,26 @@ include("lib", "app")
 		t.Errorf("cached model: %+v %v", got, current)
 	}
 }
+
+func TestFindRoot(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, map[string]string{
+		"pom.xml":     "", // of another repository, above
+		"g/.git/HEAD": "", "g/settings.gradle.kts": "", "g/build.gradle.kts": "", "g/app/build.gradle.kts": "", "g/app/src/A.kt": "",
+		"m/.git/HEAD": "", "m/pom.xml": "", "m/core/pom.xml": "", "m/core/src/A.kt": "",
+		"k/.git/HEAD": "", "k/pom.xml": "", "k/part/kcls.json": "", "k/part/src/A.kt": "",
+		"f/.git/HEAD": "", "f/src/A.kt": "",
+	})
+	for path, want := range map[string]string{
+		"g/app/src/A.kt":  "g",
+		"g/app":           "g",
+		"m/core/src/A.kt": "m",
+		"k/part/src/A.kt": "k/part",
+		"f/src/A.kt":      "f/src",
+		"f":               "f",
+	} {
+		if got := FindRoot(filepath.Join(root, path)); got != filepath.Join(root, want) {
+			t.Errorf("%s: %s, want %s", path, got, want)
+		}
+	}
+}

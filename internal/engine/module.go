@@ -561,7 +561,7 @@ func (m *module) startSearch(files []*features.File, own []string, check map[str
 	m.searches++
 	go func() {
 		defer cancel()
-		res, err := m.run(ctx, files, own, nil, check)
+		res, err := m.run(ctx, files, own, nil, check, false)
 		s.res, s.err = res, err
 		if err != nil {
 			m.mu.Lock()
@@ -584,7 +584,7 @@ func (m *module) start(files []*features.File, own []string) *run {
 	m.analyses++
 	go func() {
 		defer cancel()
-		res, err := m.run(ctx, files, own, nil, nil)
+		res, err := m.run(ctx, files, own, nil, nil, true)
 		m.mu.Lock()
 		if m.running == r {
 			m.running = nil
@@ -606,8 +606,10 @@ func (m *module) start(files []*features.File, own []string) *run {
 // run analyzes files; complete, if it isn't nil, asks for a completion.
 // A search analysis, with check, checks only the Kotlin files whose paths
 // are in check: it declares those of the others that they can reach, and
-// leaves out the rest.
-func (m *module) run(ctx context.Context, files []*features.File, own []string, complete *analysis.Complete, check map[string]bool) (*features.Analysis, error) {
+// leaves out the rest. With warn too, for the diagnostics of the checked
+// files, it leaves out none: that a when lacks a branch for a sealed
+// class's subclass depends on a file that the checked one doesn't name.
+func (m *module) run(ctx context.Context, files []*features.File, own []string, complete *analysis.Complete, check map[string]bool, warn bool) (*features.Analysis, error) {
 	lib, sess, done, err := m.library()
 	if err != nil {
 		return nil, err
@@ -621,9 +623,11 @@ func (m *module) run(ctx context.Context, files []*features.File, own []string, 
 				total++
 			}
 		}
-		files = features.Reach(files, check)
+		if !warn {
+			files = features.Reach(files, check)
+		}
 	}
-	var opts = analysis.Options{Warnings: complete == nil && !search, ExtraWarnings: !search, Complete: complete}
+	var opts = analysis.Options{Warnings: warn, ExtraWarnings: warn || !search, Complete: complete}
 	var kt []*features.File
 	for _, f := range files {
 		switch filepath.Ext(f.Snapshot.Path()) {
