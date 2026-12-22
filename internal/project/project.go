@@ -367,6 +367,31 @@ func Detect(root string) string {
 	return "folder"
 }
 
+// FindRoot returns the root of the project that the file or directory at
+// path is in: the nearest directory above it with a kcls.json or Gradle
+// settings, else the outermost with a Gradle or Maven build file, in the
+// same Git repository; else the directory itself, or the file's.
+func FindRoot(path string) string {
+	dir := path
+	if fi, err := os.Stat(path); err != nil || !fi.IsDir() {
+		dir = filepath.Dir(path)
+	}
+	root := dir
+	for d := dir; ; d = filepath.Dir(d) {
+		for _, f := range []string{ConfigFile, "settings.gradle.kts", "settings.gradle"} {
+			if _, err := os.Stat(filepath.Join(d, f)); err == nil {
+				return d
+			}
+		}
+		if Detect(d) != "folder" {
+			root = d
+		}
+		if _, err := os.Stat(filepath.Join(d, ".git")); err == nil || d == filepath.Dir(d) {
+			return root
+		}
+	}
+}
+
 // Import runs the build of the workspace at root, Gradle or Maven, to
 // find its modules.
 func Import(ctx context.Context, root string, opts GradleOptions) (*Workspace, error) {

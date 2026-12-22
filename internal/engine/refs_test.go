@@ -341,7 +341,7 @@ func TestWorkspaceSymbols(t *testing.T) {
 		"kcls.json":     `{"modules": [{"name": "m", "roots": ["src"], "noJdk": true}]}`,
 		"src/Order.kt":  "package p\n\nclass Order\nclass OrderList\nclass BigOrder\nval order = Order()\n",
 		"src/Build.kt":  "package p\n\nclass StringMaker\nfun String.orderly() = 1\n",
-		"src/Buffer.kt": "package p\n\nclass Smooth\n",
+		"src/Buffer.kt": "package p\n\nclass Smooth { companion object { fun fill() = 1 } }\n",
 		"src/Pay.java":  "package p.j;\n\npublic class Pay { enum Order { A } }\n",
 		"src/None.kt":   "package p\n\nclass None\n",
 	})
@@ -371,6 +371,14 @@ func TestWorkspaceSymbols(t *testing.T) {
 		{"gorder", []string{"p.BigOrder"}, nil},
 		{"StrMak", []string{"p.StringMaker"}, nil},
 		{"zzz", nil, nil},
+		// With what declares it: a package or its end, a class, a
+		// receiver, a companion object's class.
+		{"p.Order", []string{"p.Order", "p.OrderList"}, []string{"Order.kt", "Pay.java"}},
+		{"Pay.Order", []string{"p.j.Pay.Order"}, []string{"Order.kt", "Pay.java"}},
+		{"j.Pay", []string{"p.j.Pay"}, []string{"Pay.java"}},
+		{"String.orderly", []string{"p.String.orderly"}, []string{"Build.kt"}},
+		{"Smooth.fill", []string{"p.Smooth.Companion.fill"}, []string{"Buffer.kt"}},
+		{"ooth.fill", nil, nil},
 	} {
 		files := &parses{}
 		e := New(Options{Files: files, CacheDir: t.TempDir(), NoImport: true, Logf: t.Logf, SourcesTTL: time.Hour})

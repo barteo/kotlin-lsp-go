@@ -18,7 +18,9 @@ bin/kcls            # LSP on stdin and stdout
 bin/kcls -listen :9999   # LSP on TCP, as kotlin-lsp's default port
 ```
 
-Logs go to stderr, or to the file `-log` names. Running `main`
+Logs go to stderr, or to the file `-log` names. `kcls refs Cart.total`
+and the like [answer one question](#ask-from-the-command-line) without a
+client. Running `main`
 functions and tests outside Gradle and Maven compiles with
 [kc](https://github.com/barteo/kotlin-compiler-go):
 
@@ -39,6 +41,52 @@ also goes to the VS Code Marketplace and Open VSX.
   `/plugin install kcls@kotlin-lsp-go`.
 - **Other editors:** run `kcls` as a stdio language server for the
   `kotlin` language and `.kt` and `.kts` files.
+
+## Ask from the command line
+
+A command answers one question and exits, for scripts and for coding
+agents without an LSP client, as in Claude Code's cloud sessions:
+
+```sh
+kcls symbols Cart                 # where names like it are declared
+kcls def src/Main.kt:12:total     # where a name on line 12 is declared
+kcls refs Cart.total              # who refers to it
+kcls impl Priced                  # subclasses, or a member's overrides
+kcls callers Cart.total           # the calls of it, and what makes them
+kcls callees Cart.total           # what it calls
+kcls hover Cart.total             # its signature and documentation
+kcls check src/Main.kt            # errors and warnings; -nowarn: errors
+```
+
+- **A target** is a name, qualified as far as it takes to tell it from
+  others (`total`, `Cart.total`, `shop.Cart.total`, `String.shout` for an
+  extension), or a place: `file:line:column`, `file:line:name` for a name
+  on that line, or `file:line` for what the line declares. If a name
+  isn't enough, the command lists what it could mean. Overloads have one
+  name, so each is answered, under a `#` line.
+- **Answers** are lines of `path:line:column: text`, with columns from 1,
+  as kotlinc's. The exit code is 0 with an answer, 1 without one, and 2 if
+  the question couldn't be answered, or only in part: stderr says why.
+  `check` exits with 1 if there are errors.
+- **`check`** without arguments checks every file. With files or
+  directories it checks only those, which is faster, and doesn't tell what
+  a change breaks elsewhere.
+- **The project** is found from the target's file or the working
+  directory: the nearest directory above with a `kcls.json` or Gradle
+  settings, else the outermost with a build file, in the Git repository;
+  or `-root` names it. If the model of its [build](#projects) isn't
+  cached, the command imports it first, and fails if the import does.
+  `-no-import` answers without it, not knowing the libraries. `-reimport`
+  imports it again, as when a download failed and names of a library are
+  unresolved.
+- Each command starts from the sources, in memory: it doesn't use a
+  running server. On the generated module of 1001 files (400,000 lines,
+  linux/amd64, 4 CPUs), `symbols` takes 0.04 to 1 s, `def`, `hover` and
+  `check` of a file 2 to 3 s, `refs` and `callers` 4 s, and `check` of
+  everything 17 s; with 21 files, 0.4 s at most.
+
+As in the server, references are those in Kotlin files: Java code,
+comments and strings take a text search.
 
 ## What works
 
@@ -169,7 +217,8 @@ How the server behaves:
   the classes that list it as a supertype.
 - **Workspace symbols** match the query's letters in order, best first:
   the exact name, a prefix, camel humps (`SB` or `StrBu` for
-  `StringBuilder`), a substring. They are the declarations of every
+  `StringBuilder`), a substring. A query with a dot (`Cart.total`) looks
+  in the class, package or receiver before it. They are the declarations of every
   module's Kotlin files, the types of its Java files, and, for a query of
   two letters or more, the classes of the class path and the JDK that
   have sources, at most 200. If the sources have the exact name, or names

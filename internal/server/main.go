@@ -16,12 +16,16 @@ import (
 // cmd/kcls does, and returns the process's exit code.
 //
 //	kcls [-stdio] [-listen addr] [-log file] [-version]
+//	kcls command [flags] [arguments]
 //
-// By default it serves one client on stdin and stdout. With -listen it
+// The commands answer one question and exit (Query). By default it serves one client on stdin and stdout. With -listen it
 // accepts clients on a TCP address (":9999", as kotlin-lsp listens) and
 // serves each in turn until it is interrupted. Logs go to stderr, or to
 // the -log file.
 func Main(name string, args []string, version string, stdin io.Reader, stdout, stderr io.Writer) int {
+	if len(args) > 0 && isQuery(args[0]) {
+		return Query(name, args[0], args[1:], version, stdout, stderr)
+	}
 	flags := flag.NewFlagSet(name, flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	flags.Bool("stdio", true, "serve one client on stdin and stdout (the default)")
@@ -31,6 +35,8 @@ func Main(name string, args []string, version string, stdin io.Reader, stdout, s
 	flags.Usage = func() {
 		fmt.Fprintf(stderr, "usage: %s [-stdio] [-listen addr] [-log file] [-version]\n\n%s is the kc Kotlin language server.\n\n", name, name)
 		flags.PrintDefaults()
+		fmt.Fprintf(stderr, "\nWith a command, it answers one question about the project and exits:\n\n")
+		queryUsage(stderr, name)
 	}
 	if err := flags.Parse(args); err != nil {
 		if err == flag.ErrHelp {

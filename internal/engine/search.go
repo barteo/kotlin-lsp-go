@@ -123,7 +123,7 @@ func (e *Engine) Search(ctx context.Context, words []string, from string, visit 
 				a, err := c.m.analyzeFor(ctx, c.paths)
 				if err != nil {
 					if ctx.Err() == nil {
-						e.logf("engine: search in %s: %v", c.m.pm.ID, err)
+						e.skipped(c.m, err)
 					}
 				} else {
 					s = &Scope{Analysis: a}
@@ -252,6 +252,9 @@ func (e *Engine) kept(m *module) bool {
 // whose search analysis checked only some of their files, so that a
 // search for another name needs no analysis.
 func (e *Engine) completeSearched() {
+	if e.opts.OneShot {
+		return
+	}
 	go e.analyzeKept(e.ctx, (*module).hasSearch)
 }
 
@@ -265,6 +268,9 @@ const refreshDelay = 2 * time.Second
 // compete with the request. A search after an edit then usually finds a
 // current analysis.
 func (e *Engine) refreshLater() {
+	if e.opts.OneShot {
+		return
+	}
 	e.searchMu.Lock()
 	defer e.searchMu.Unlock()
 	if e.refreshStop != nil {
