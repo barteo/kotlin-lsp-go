@@ -2,6 +2,9 @@
   "kcls": {
     "command": "kcls",
     "args": [],
+    "initializationOptions": {
+      "snapToDeclaration": true
+    },
     "extensionToLanguage": {
       ".kt": "kotlin",
       ".kts": "kotlin"

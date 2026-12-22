@@ -74,8 +74,13 @@ func NewAnalysis(res *analysis.Result, module string, files []*File, own []strin
 	return a
 }
 
-// File returns the analyzed file at path, or nil.
-func (a *Analysis) File(path string) *File { return a.files[path] }
+// File returns the analyzed file at path, or nil; nil if a is nil.
+func (a *Analysis) File(path string) *File {
+	if a == nil {
+		return nil
+	}
+	return a.files[path]
+}
 
 // Files returns the analyzed files, by path.
 func (a *Analysis) Files() []*File {

@@ -17,18 +17,8 @@ import (
 // then letters at word starts (camel humps: "SB" or "StrBu" for
 // StringBuilder), then a substring, then letters anywhere.
 func MatchScore(query, name string) (int, bool) {
-	if query == "" {
-		return 0, true
-	}
-	switch {
-	case name == query:
-		return 1000, true
-	case strings.EqualFold(name, query):
-		return 900, true
-	case strings.HasPrefix(name, query):
-		return 800 - len(name), true
-	case len(name) >= len(query) && strings.EqualFold(name[:len(query)], query):
-		return 700 - len(name), true
+	if score, ok := PrefixScore(query, name); ok {
+		return score, true
 	}
 	if humps(query, name) {
 		return 600 - len(name), true
@@ -40,6 +30,30 @@ func MatchScore(query, name string) (int, bool) {
 		return 200 - len(name), true
 	}
 	return 0, false
+}
+
+// ExactScore is the score of a name that is the query. A higher one than
+// PrefixScore's others, it is the only one that ignores no difference.
+const ExactScore = 1000
+
+// PrefixScore is MatchScore for the names that start with the query,
+// ignoring case; the others don't match.
+func PrefixScore(query, name string) (int, bool) {
+	switch {
+	case query == "":
+		return 0, true
+	case len(name) < len(query):
+		return 0, false // case folding that changes a length doesn't count
+	case name == query:
+		return ExactScore, true
+	case strings.HasPrefix(name, query):
+		return 800 - len(name), true
+	case !strings.EqualFold(name[:len(query)], query):
+		return 0, false
+	case len(name) == len(query):
+		return 900, true
+	}
+	return 700 - len(name), true
 }
 
 // humps reports whether each run of query's letters starts a word of
@@ -112,8 +126,19 @@ func BestMatches(ms []Match, limit int) []protocol.SymbolInformation {
 }
 
 // WorkspaceSymbols returns the declarations of a file for workspace/symbol:
-// its outline flattened, each with the qualified name of its container.
+// its outline flattened, each with the qualified name of its container;
+// of a Java file, its types.
 func WorkspaceSymbols(f *File) []protocol.SymbolInformation {
+	if strings.HasSuffix(f.Snapshot.Path(), ".java") {
+		var out []protocol.SymbolInformation
+		for _, t := range javaTypes(f.Mapper.Text()) {
+			out = append(out, protocol.SymbolInformation{
+				Name: t.name, Kind: t.kind, ContainerName: t.container,
+				Location: protocol.Location{URI: f.URI, Range: f.Mapper.Range(t.start, t.start+len(t.name))},
+			})
+		}
+		return out
+	}
 	var prefix []string
 	if d := f.Snapshot.RootNode().ChildKind(psi.KindPACKAGE_DIRECTIVE); d.Valid() && d.Path() != "" {
 		prefix = []string{d.Path()}

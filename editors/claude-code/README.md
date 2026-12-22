@@ -38,6 +38,20 @@ reads them again when they change, so the answers follow the edits an
 agent makes. It imports a Gradle build in the background the first time
 and caches the model.
 
+When it starts, kcls works out in the background who refers to what in
+every module, in memory; it writes no index to disk. From then on it
+usually answers sooner than `rg` searches the project
+([numbers](../../bench/results/agent.md)). Until then, the first search for a
+symbol takes a fraction of a second, and the first for references a few
+seconds.
+
+- To start from a name, ask for workspace symbols: the answer has the
+  position the other requests take. Java types are in it too.
+- A position on a declaration's line but beside its name counts as one on
+  the name (`snapToDeclaration` in `.lsp.json`).
+- References are those in Kotlin files. Comments, strings, resources and
+  the code of Java files still take a text search.
+
 If Claude Code can't start the server, `/plugin` shows
 `Executable not found in $PATH: "kcls"`; `claude --debug` logs the
 server's start and its stderr.

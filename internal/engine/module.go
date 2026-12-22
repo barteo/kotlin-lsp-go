@@ -52,6 +52,9 @@ type module struct {
 	analyses int
 	search   *searchRun // the last search analysis, finished or running
 	searches int
+
+	refsMu sync.Mutex
+	refs   map[string]*features.Refs // its own files' references, by path
 }
 
 // run is an analysis of some files, which the requests for those files
@@ -237,6 +240,9 @@ func (m *module) hasLast() bool {
 	return m.last != nil
 }
 
+// hasAnalysis reports whether the module keeps an analysis of some kind.
+func (m *module) hasAnalysis() bool { return m.hasLast() || m.hasSearch() }
+
 // hasSearch reports whether the module keeps a search analysis.
 func (m *module) hasSearch() bool {
 	m.mu.Lock()
@@ -271,12 +277,23 @@ func (m *module) config() analysis.Config {
 			cfg.Compose = true
 		}
 	}
-	var builds []string
+	var builds, generated []string
 	for _, d := range m.deps {
-		if d.Output != "" {
-			builds = append(builds, d.Output)
-			if i := strings.Index(d.Output, string(filepath.Separator)+"build"+string(filepath.Separator)); i >= 0 {
-				builds = append(builds, d.Output[:i+len("/build")])
+		if d.Output == "" {
+			continue
+		}
+		builds = append(builds, d.Output)
+		dir := buildDir(d.Output)
+		if dir == "" {
+			continue
+		}
+		builds = append(builds, dir)
+		// The classes a dependency's build generates and compiles against,
+		// in its build directory, as an Android library's R, aren't in its
+		// sources: they are on its class path only.
+		for _, e := range d.ClassPath {
+			if within(e, dir) && !within(e, d.Output) && !slices.Contains(generated, e) {
+				generated = append(generated, e)
 			}
 		}
 	}
@@ -289,7 +306,22 @@ func (m *module) config() analysis.Config {
 			cfg.FriendPaths = append(cfg.FriendPaths, e)
 		}
 	}
+	for _, e := range generated {
+		if exists(e) && !slices.Contains(cfg.ClassPath, e) {
+			cfg.ClassPath = append(cfg.ClassPath, e)
+		}
+	}
 	return cfg
+}
+
+// buildDir returns the build directory an output is in, as
+// lib/build for lib/build/tmp/kotlin-classes/debug, or "".
+func buildDir(output string) string {
+	sep := string(filepath.Separator)
+	if i := strings.Index(output, sep+"build"+sep); i >= 0 {
+		return output[:i+len(sep+"build")]
+	}
+	return ""
 }
 
 // library opens the module's class path, unless it is open, and the
@@ -380,34 +412,27 @@ func (m *module) firstSource() string {
 // dependencies. own are the paths of the module's own Kotlin files.
 func (m *module) files(path string) (files []*features.File, own []string, err error) {
 	srcs := m.sources()
-	add := func(p string, mine bool) error {
-		f, err := m.e.opts.Files.File(p)
-		if err != nil {
-			if p == path {
-				return err
-			}
-			return nil // deleted meanwhile
-		}
-		files = append(files, f)
-		if mine && strings.HasSuffix(p, ".kt") {
-			own = append(own, p)
-		}
-		return nil
-	}
 	mine := srcs[m.pm]
 	if !slices.Contains(mine, path) {
-		if err := add(path, true); err != nil {
-			return nil, nil, err
-		}
+		mine = append([]string{path}, mine...)
 	}
-	for _, p := range mine {
-		if err := add(p, true); err != nil {
-			return nil, nil, err
-		}
-	}
+	paths := slices.Clone(mine)
 	for _, d := range m.deps {
-		for _, p := range srcs[d] {
-			add(p, false)
+		paths = append(paths, srcs[d]...)
+	}
+	got := make([]*features.File, len(paths))
+	errs := make([]error, len(paths))
+	each(len(paths), func(i int) { got[i], errs[i] = m.e.opts.Files.File(paths[i]) })
+	for i, p := range paths {
+		if errs[i] != nil {
+			if p == path {
+				return nil, nil, errs[i]
+			}
+			continue // deleted meanwhile
+		}
+		files = append(files, got[i])
+		if i < len(mine) && strings.HasSuffix(p, ".kt") {
+			own = append(own, p)
 		}
 	}
 	return files, own, nil
@@ -459,7 +484,10 @@ func (m *module) analyze(ctx context.Context, path string) (*features.Analysis, 
 // files; else it is a search analysis, which checks only those files and
 // declares the others they can reach (features.Reach), with warnings
 // off. A search analysis is kept, for a later search whose files it
-// checked; the next one also checks this one's files.
+// checked; the next one also checks this one's files. If the module's
+// analysis is running, a search analysis of a few files runs beside it,
+// and whichever is done first is returned; one of more waits for it, as
+// both together would take longer, and twice the memory.
 func (m *module) analyzeFor(ctx context.Context, paths []string) (*features.Analysis, error) {
 	for {
 		files, own, err := m.files(paths[0])
@@ -467,8 +495,11 @@ func (m *module) analyzeFor(ctx context.Context, paths []string) (*features.Anal
 			return nil, err
 		}
 		m.mu.Lock()
-		whole := m.last != nil && slices.Equal(m.lastKey, files) ||
-			m.running != nil && slices.Equal(m.running.key, files)
+		whole := m.last != nil && slices.Equal(m.lastKey, files)
+		running := m.running
+		if running != nil && !slices.Equal(running.key, files) {
+			running = nil
+		}
 		s := m.search
 		if !whole && (s == nil || !slices.Equal(s.key, files) || !covers(s.check, paths) || s.failed()) {
 			check := map[string]bool{}
@@ -478,7 +509,7 @@ func (m *module) analyzeFor(ctx context.Context, paths []string) (*features.Anal
 			for _, p := range paths {
 				check[p] = true
 			}
-			if whole = 2*len(check) > len(own); !whole {
+			if whole = 2*len(check) > len(own) || running != nil && len(check) > besideWhole; !whole {
 				if s != nil {
 					s.cancel() // out of date, or checks too little
 				}
@@ -489,7 +520,13 @@ func (m *module) analyzeFor(ctx context.Context, paths []string) (*features.Anal
 		if whole {
 			return m.analyze(ctx, paths[0])
 		}
+		var other chan struct{}
+		if running != nil {
+			other = running.done
+		}
 		select {
+		case <-other:
+			continue // the module's analysis is current now, if it didn't fail
 		case <-s.done:
 			if s.err != nil && errors.Is(s.err, context.Canceled) && ctx.Err() == nil && m.e.ctx.Err() == nil {
 				continue // superseded
@@ -500,6 +537,10 @@ func (m *module) analyzeFor(ctx context.Context, paths []string) (*features.Anal
 		}
 	}
 }
+
+// besideWhole is how many files a search analysis checks at most while the
+// module's analysis runs.
+const besideWhole = 50
 
 // covers reports whether check has every one of paths.
 func covers(check map[string]bool, paths []string) bool {

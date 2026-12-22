@@ -7,7 +7,7 @@
       "name": "kcls",
       "source": "./editors/claude-code",
       "description": "Kotlin code intelligence (kcls) for .kt and .kts files",
-      "version": "0.0.1",
+      "version": "0.0.2",
       "license": "Apache-2.0",
       "homepage": "https://github.com/barteo/kotlin-lsp-go/tree/main/editors/claude-code",
       "keywords": ["kotlin", "lsp", "language-server"],

@@ -99,8 +99,9 @@ How the server behaves:
   or a final class. A
   reference counts if it resolves to the same declaration, so a
   same-named declaration in another module or class isn't one. A class's
-  references include its constructor calls, type references and
-  imports; a parameter's, its named arguments, on which these requests
+  references include its constructor calls, type references, imports, and
+  its name before a dot or `::` (`Outer.Inner`, `Foo.create()`,
+  `Foo::class`); a parameter's, its named arguments, on which these requests
   and definition work too. Renaming a member renames
   the members it overrides and those that override it, and a new name
   that is a keyword is quoted in backticks. Library declarations can't
@@ -109,6 +110,17 @@ How the server behaves:
   and its imports are among its references.
 
   How a search is fast:
+  - **References kept.** kcls keeps, in memory only, what each name in
+    every file it analyzed refers to. That is small, unlike an analysis,
+    and a search of such files needs no analysis. Each request first
+    checks every source's size and time. When a file changed, the
+    references of the files the change can affect are forgotten: the
+    file itself, and those that write the name of a declaration whose
+    signature changed, or of one whose type may be another with it,
+    through any number of files. So a body edit, or a new function no one
+    names yet, costs its file only. A changed extension operator, a
+    changed star import or a changed Java file forgets the references of
+    every file that sees it.
   - **Search analyses.** A module with a current analysis, or in which
     more than half of the files contain the name, is analyzed whole, and
     the next request reuses its analysis. Otherwise its *search analysis*
@@ -125,6 +137,10 @@ How the server behaves:
     This is sound because Kotlin resolves only the names written in the
     file that uses them. A module keeps its last search analysis for a
     later search whose files it checked; the next one also checks those.
+    Hover, definition and the other questions about a position take the
+    module's current analysis, or else a search analysis of that file.
+    While the module's whole analysis runs, one of up to 50 files runs
+    beside it.
   - **Kept modules.** Of the modules a search analyzed that have no open
     document, the two most recent (`KeepSearched`) keep their analyses,
     and the memory of the others is returned to the system 5 s later. A
@@ -133,11 +149,11 @@ How the server behaves:
     needs no analysis, and the kept modules are analyzed again 2 s after
     the last source change or request, one at a time, so that a search
     after an edit usually finds a current analysis.
-  - **Start-up.** When the client watches files, kcls reads and parses
-    every Kotlin and Java source in the background, on half the
-    processors, then analyzes and keeps the two modules with the most
-    dependencies, which most searches look in. The first search then
-    usually needs no analysis.
+  - **Start-up.** kcls reads and parses every Kotlin and Java source in
+    the background, then makes the references of every module's files, one
+    module at a time, and releases its analysis. It waits while a request
+    is under way. The references a change made it forget are made again 2
+    s after the last source change or request.
   - **Parses kept.** Analyses are of parsed files, so a file parsed
     again with the same text would throw them away: a document opened
     or closed with the text of the file on disk keeps the parse read
@@ -154,8 +170,17 @@ How the server behaves:
 - **Workspace symbols** match the query's letters in order, best first:
   the exact name, a prefix, camel humps (`SB` or `StrBu` for
   `StringBuilder`), a substring. They are the declarations of every
-  module's Kotlin files, and, for a query of two letters or more, the
-  classes of the class path and the JDK that have sources, at most 200.
+  module's Kotlin files, the types of its Java files, and, for a query of
+  two letters or more, the classes of the class path and the JDK that
+  have sources, at most 200. If the sources have the exact name, or names
+  that start with a query of four letters or more, looser matches are
+  left out, and an exact one saves looking in the libraries. Until the
+  sources are parsed, kcls searches their text for the query and parses
+  only the files that have it; it parses all if none has.
+- **A position beside a name** has no symbol, so a request there answers
+  nothing. With `{"snapToDeclaration": true}` in `initializationOptions`,
+  which the Claude Code plugin sets, it is one on the name declared on
+  that line, if there is exactly one; not for rename.
 - **Semantic tokens** classify names by what they resolve to (a method,
   a read-only property, a parameter, an interface, a type parameter),
   with `deprecated` where kotlinc would warn and `defaultLibrary` for
@@ -428,6 +453,21 @@ semantic tokens) read its facts in one pass without copying them.
 [bench/results/lsp.md](../bench/results/lsp.md) has the numbers from
 before compact facts and before incremental updates.
 
+[bench/agent](../bench/agent/main.go) asks what a coding agent does:
+where a name is declared, who refers to it, what implements it. It times
+kcls against `rg` and `grep` for the same names, on a generated module of
+1000 files or on any project (`-root`), whose build it lets kcls import
+first. On the generated module, warm, kcls answers in 1 to 3 ms at the
+median, where `rg` takes 8 ms. The warm-up takes 16 s; until it is done,
+the first question for references takes about 3.4 s.
+[bench/results/agent.md](../bench/results/agent.md) has the numbers.
+[bench/claude](../bench/claude/main.go) compares Claude Code with and
+without the plugin on questions about a project that you give it.
+
+```sh
+go run ./bench/agent
+```
+
 ## Design
 
 ```
@@ -487,6 +527,7 @@ Still to come from kc:
   fixes of errors (unresolved references, non-exhaustive `when`, missing
   implementations) recognize them by kc's message; more fixes for
   errors (type mismatches, missing arguments) need names and ranges;
+- references in Java files, which kc declares but doesn't check;
 - which names an import brings into use: organize imports judges by
   names, so an import whose name a member or local also has counts as
   used;

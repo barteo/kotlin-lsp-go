@@ -26,6 +26,10 @@ type Searcher interface {
 	// it needs. Search stops at the first error visit returns, and
 	// returns it.
 	Search(ctx context.Context, words []string, from string, visit func(Scope) error) error
+	// Refs calls visit with the references of each file Search would
+	// find, among src's current files. It needs an analysis only of the
+	// files whose references it doesn't have.
+	Refs(ctx context.Context, words []string, from string, visit func(src Sources, refs *Refs) error) error
 }
 
 // Scope is a module's analysis and some of its own files.
@@ -35,33 +39,29 @@ type Scope struct {
 }
 
 // find returns the occurrences of k in the workspace: in its own file
-// alone for a declaration only that file can refer to, else in the files
-// of the modules that can see it.
-func find(ctx context.Context, s Searcher, a *Analysis, f *File, k Key) ([]Occurrence, error) {
-	if fileLocal(a, k) {
-		if a == nil {
+// alone for a declaration only that file can refer to, whose references
+// are own, else in the files of the modules that can see it. own may be
+// nil if k isn't such a declaration.
+func find(ctx context.Context, s Searcher, src Sources, own *Refs, k Key) ([]Occurrence, error) {
+	if fileLocal(src, k) {
+		if own == nil {
 			return nil, nil
 		}
-		if df := a.File(k.Path); k.Source() && df != nil {
-			f = df
-		}
-		if f == nil {
-			return nil, nil
-		}
-		return Occurrences(a, f, k), nil
+		return own.Occurrences(NewQuery(src, k)), nil
 	}
-	// An Occurrence keeps its file and node, not the analysis, which
-	// the search may then release.
 	seen := map[[2]any]bool{}
 	var out []Occurrence
-	err := s.Search(ctx, []string{k.Name}, k.Path, func(sc Scope) error {
-		for _, sf := range sc.Files {
-			for _, o := range Occurrences(sc.Analysis, sf, k) {
-				id := [2]any{sf.Snapshot.Path(), o.Node.Range().Start}
-				if !seen[id] {
-					seen[id] = true
-					out = append(out, o)
-				}
+	var q Query
+	var at Sources // the files q is of
+	err := s.Refs(ctx, []string{k.Name}, k.Path, func(src Sources, r *Refs) error {
+		if at != src {
+			q, at = NewQuery(src, k), src
+		}
+		for _, o := range r.Occurrences(q) {
+			id := [2]any{r.File.Snapshot.Path(), o.Node.Range().Start}
+			if !seen[id] {
+				seen[id] = true
+				out = append(out, o)
 			}
 		}
 		return nil
@@ -74,12 +74,12 @@ func find(ctx context.Context, s Searcher, a *Analysis, f *File, k Key) ([]Occur
 }
 
 // declNode returns the node that declares the source declaration k in
-// a's files, if a has its file.
-func declNode(a *Analysis, k Key) psi.NodeRef {
-	if a == nil || !k.Source() {
+// src's files, if src has its file.
+func declNode(src Sources, k Key) psi.NodeRef {
+	if !k.Source() {
 		return psi.NodeRef{}
 	}
-	f := a.File(k.Path)
+	f := src.File(k.Path)
 	if f == nil {
 		return psi.NodeRef{}
 	}
@@ -90,11 +90,11 @@ func declNode(a *Analysis, k Key) psi.NodeRef {
 // declaration k: a local or a parameter, a private declaration, one in a
 // private class, or one declared in a function's or an initializer's
 // code, as a local class's members and an anonymous object's.
-func fileLocal(a *Analysis, k Key) bool {
+func fileLocal(src Sources, k Key) bool {
 	if k.Local() {
 		return true
 	}
-	n := declNode(a, k)
+	n := declNode(src, k)
 	if !n.Valid() {
 		return false
 	}
@@ -163,9 +163,9 @@ func extendable(cls psi.NodeRef) bool {
 // overridable reports whether another declaration may override the
 // member k: one that is open, abstract or an override that isn't final,
 // or an interface's, and not private nor an object's or a final class's.
-// A member that isn't in a's files, as a library's, may be.
-func overridable(a *Analysis, k Key) bool {
-	n := declNode(a, k)
+// A member that isn't in src's files, as a library's, may be.
+func overridable(src Sources, k Key) bool {
+	n := declNode(src, k)
 	if !n.Valid() {
 		return true
 	}
@@ -193,10 +193,34 @@ func References(ctx context.Context, s Searcher, a *Analysis, f *File, pos proto
 	if !ok || !k.Valid() {
 		return nil, nil
 	}
+	return ReferencesTo(ctx, s, a, ownRefs(a, f, k), k, includeDecl)
+}
+
+// ownRefs returns the references of the file that declares k, or of f, if
+// only that file can refer to k.
+func ownRefs(a *Analysis, f *File, k Key) *Refs {
+	if a == nil || !fileLocal(a, k) {
+		return nil
+	}
+	if df := a.File(k.Path); k.Source() && df != nil {
+		f = df
+	} else if f != nil {
+		f = a.File(f.Snapshot.Path())
+	}
+	if f == nil {
+		return nil
+	}
+	return NewRefs(a, f)
+}
+
+// ReferencesTo returns the locations of the references to the declaration
+// k of src's files; own are the references of k's file, for a declaration
+// only it can refer to.
+func ReferencesTo(ctx context.Context, s Searcher, src Sources, own *Refs, k Key, includeDecl bool) ([]protocol.Location, error) {
 	// A member's references include those of the members that override
 	// it: a call of an override may be a call of it.
 	keys := []Key{k}
-	if k.Class != "" && (k.Kind == "function" || k.Kind == "property") && overridable(a, k) {
+	if k.Class != "" && (k.Kind == "function" || k.Kind == "property") && overridable(src, k) {
 		decls, err := overriders(ctx, s, k)
 		if err != nil {
 			return nil, err
@@ -206,7 +230,7 @@ func References(ctx context.Context, s Searcher, a *Analysis, f *File, pos proto
 	var occs []Occurrence
 	seen := map[[2]any]bool{}
 	for _, kk := range keys {
-		os, err := find(ctx, s, a, f, kk)
+		os, err := find(ctx, s, src, own, kk)
 		if err != nil {
 			return nil, err
 		}
@@ -296,7 +320,7 @@ func Rename(ctx context.Context, s Searcher, a *Analysis, f *File, pos protocol.
 	edit := &protocol.WorkspaceEdit{Changes: map[protocol.DocumentURI][]protocol.TextEdit{}}
 	seen := map[[2]any]bool{}
 	for _, kk := range keys {
-		occs, err := find(ctx, s, a, f, kk)
+		occs, err := find(ctx, s, a, ownRefs(a, f, kk), kk)
 		if err != nil {
 			return nil, err
 		}
@@ -348,11 +372,8 @@ func related(ctx context.Context, s Searcher, a *Analysis, k Key) ([]Key, error)
 // appendDeclKeys appends the keys of declarations that keys lacks.
 func appendDeclKeys(keys []Key, decls []decl) []Key {
 	for _, d := range decls {
-		if fa, ok := d.a.Result.Fact(analysis.ElementID{Snapshot: d.f.Snapshot.ID(), Node: d.n.ID()}); ok && fa.Symbol != 0 {
-			sym, _ := d.a.Result.Symbol(fa.Symbol)
-			if dk := keyOf(d.a, sym, nil); !slices.Contains(keys, dk) {
-				keys = append(keys, dk)
-			}
+		if dk, ok := d.r.declKey(d.src, d.n); ok && !slices.Contains(keys, dk) {
+			keys = append(keys, dk)
 		}
 	}
 	return keys
@@ -411,11 +432,11 @@ func member(cls psi.NodeRef, k Key) psi.NodeRef {
 
 // ---- implementations ----
 
-// decl is a declaration in an analyzed file.
+// decl is a declaration in one of src's files, whose references are r.
 type decl struct {
-	a *Analysis
-	f *File
-	n psi.NodeRef
+	src Sources
+	r   *Refs
+	n   psi.NodeRef
 }
 
 func (d decl) location() protocol.Location {
@@ -423,7 +444,7 @@ func (d decl) location() protocol.Location {
 	if id := d.n.NameIdentifier(); id.Valid() {
 		sel = id
 	}
-	return protocol.Location{URI: d.f.URI, Range: d.f.Range(sel)}
+	return protocol.Location{URI: d.r.File.URI, Range: d.r.File.Range(sel)}
 }
 
 // Implementations returns the classes that extend or implement the class
@@ -434,14 +455,20 @@ func Implementations(ctx context.Context, s Searcher, a *Analysis, f *File, pos 
 	if !ok {
 		return nil, nil
 	}
+	return ImplementationsOf(ctx, s, a, k)
+}
+
+// ImplementationsOf returns the implementations, as Implementations does,
+// of the declaration k of src's files.
+func ImplementationsOf(ctx context.Context, s Searcher, src Sources, k Key) ([]protocol.Location, error) {
 	var decls []decl
 	var err error
 	switch {
 	case k.Kind == "class":
-		if n := declNode(a, k); !n.Valid() || extendable(n) {
+		if n := declNode(src, k); !n.Valid() || extendable(n) {
 			decls, err = subclasses(ctx, s, k, false)
 		}
-	case k.Class != "" && (k.Kind == "function" || k.Kind == "property") && overridable(a, k):
+	case k.Class != "" && (k.Kind == "function" || k.Kind == "property") && overridable(src, k):
 		decls, err = overriders(ctx, s, k)
 	}
 	if err != nil {
@@ -452,29 +479,6 @@ func Implementations(ctx context.Context, s Searcher, a *Analysis, f *File, pos 
 		out = append(out, d.location())
 	}
 	return out, nil
-}
-
-// classDecls calls fn with each class, interface and object declared in
-// the scope's files, and its symbol.
-func classDecls(sc Scope, fn func(d decl, sym analysis.Symbol)) {
-	for _, sf := range sc.Files {
-		psi.WalkNodes(sf.Snapshot.RootNode(), func(n psi.NodeRef) bool {
-			switch n.NumericKind() {
-			case psi.KindCLASS, psi.KindOBJECT_DECLARATION:
-			case psi.KindIMPORT_LIST, psi.KindPACKAGE_DIRECTIVE:
-				return false
-			default:
-				return true
-			}
-			fa, ok := sc.Analysis.Result.Fact(analysis.ElementID{Snapshot: sf.Snapshot.ID(), Node: n.ID()})
-			if ok && fa.Symbol != 0 {
-				if sym, ok := sc.Analysis.Result.Symbol(fa.Symbol); ok && sym.Kind == "class" {
-					fn(decl{sc.Analysis, sf, n}, sym)
-				}
-			}
-			return true
-		})
-	}
 }
 
 // subclasses returns the classes in the sources whose supertypes include
@@ -492,23 +496,22 @@ func subclasses(ctx context.Context, s Searcher, k Key, direct bool) ([]decl, er
 			searched[n] = true
 		}
 		var next []string
-		// A decl keeps its analysis: the search's caller holds those of
-		// the modules with a subclass, usually few, not all it searched.
-		err := s.Search(ctx, names, k.Path, func(sc Scope) error {
-			classDecls(sc, func(d decl, sym analysis.Symbol) {
-				id := [2]any{d.f.Snapshot.Path(), d.n.Range().Start}
-				if seen[id] || !slices.Contains(sym.Supertypes, k.FQ) || sym.QualifiedName == k.FQ {
-					return
+		err := s.Refs(ctx, names, k.Path, func(src Sources, r *Refs) error {
+			for _, c := range r.classes {
+				id := [2]any{r.File.Snapshot.Path(), c.node}
+				if seen[id] || !slices.Contains(c.supertypes, k.FQ) || c.fq == k.FQ {
+					continue
 				}
-				if direct && !slices.Contains(directSupertypes(d), k.FQ) {
-					return
+				if direct && !slices.Contains(c.direct, k.FQ) {
+					continue
 				}
 				seen[id] = true
+				d := decl{src, r, r.File.Snapshot.Node(c.node)}
 				out = append(out, d)
 				if name := d.n.Name(); name != "" && !searched[name] && !direct && !slices.Contains(next, name) {
 					next = append(next, name)
 				}
-			})
+			}
 			return nil
 		})
 		if err != nil {
@@ -517,21 +520,21 @@ func subclasses(ctx context.Context, s Searcher, k Key, direct bool) ([]decl, er
 		names = next
 	}
 	slices.SortFunc(out, func(a, b decl) int {
-		return cmp.Or(strings.Compare(a.f.Snapshot.Path(), b.f.Snapshot.Path()), a.n.Range().Start-b.n.Range().Start)
+		return cmp.Or(strings.Compare(a.r.File.Snapshot.Path(), b.r.File.Snapshot.Path()), a.n.Range().Start-b.n.Range().Start)
 	})
 	return out, nil
 }
 
-// directSupertypes returns the qualified names of the types a class's
-// declaration lists as its supertypes.
-func directSupertypes(d decl) []string {
+// directSupertypes returns the qualified names of the types the class n
+// of f, a file a checked, lists as its supertypes.
+func directSupertypes(a *Analysis, f *File, n psi.NodeRef) []string {
 	var out []string
-	list := d.n.ChildKind(psi.KindSUPER_TYPE_LIST)
+	list := n.ChildKind(psi.KindSUPER_TYPE_LIST)
 	psi.WalkNodes(list, func(n psi.NodeRef) bool {
 		if n.NumericKind() != psi.KindUSER_TYPE {
 			return true
 		}
-		if fa, ok := d.a.Result.Fact(analysis.ElementID{Snapshot: d.f.Snapshot.ID(), Node: n.ID()}); ok && fa.Type != nil {
+		if fa, ok := a.Result.Fact(analysis.ElementID{Snapshot: f.Snapshot.ID(), Node: n.ID()}); ok && fa.Type != nil {
 			out = append(out, fa.Type.Name)
 		}
 		return false
@@ -551,7 +554,7 @@ func overriders(ctx context.Context, s Searcher, k Key) ([]decl, error) {
 	var out []decl
 	for _, c := range classes {
 		if m := member(c.n, k); m.Valid() && hasModifier(m, psi.KindOVERRIDE_KEYWORD) {
-			out = append(out, decl{c.a, c.f, m})
+			out = append(out, decl{c.src, c.r, m})
 		}
 	}
 	return out, nil
@@ -700,7 +703,7 @@ func Supertypes(ctx context.Context, a *Analysis, k Key) []protocol.HierarchyIte
 		return nil
 	}
 	out := []protocol.HierarchyItem{}
-	for _, fq := range directSupertypes(decl{a, f, n}) {
+	for _, fq := range directSupertypes(a, f, n) {
 		if it, ok := keyItem(ctx, a, classKey(a, fq)); ok {
 			out = append(out, it)
 		}
@@ -726,12 +729,11 @@ func Subtypes(ctx context.Context, s Searcher, k Key) ([]protocol.HierarchyItem,
 
 // declItem returns the item of a declaration, with its key.
 func declItem(d decl) (protocol.HierarchyItem, bool) {
-	fa, ok := d.a.Result.Fact(analysis.ElementID{Snapshot: d.f.Snapshot.ID(), Node: d.n.ID()})
-	if !ok || fa.Symbol == 0 {
+	k, ok := d.r.declKey(d.src, d.n)
+	if !ok {
 		return protocol.HierarchyItem{}, false
 	}
-	sym, _ := d.a.Result.Symbol(fa.Symbol)
-	return item(d.f, d.n, keyOf(d.a, sym, nil))
+	return item(d.r.File, d.n, k)
 }
 
 // PrepareCallHierarchy returns the item of the function or constructor at
@@ -750,7 +752,7 @@ func PrepareCallHierarchy(ctx context.Context, a *Analysis, f *File, pos protoco
 // IncomingCalls returns the declarations that call the function k, with
 // the ranges of the calls in each.
 func IncomingCalls(ctx context.Context, s Searcher, a *Analysis, k Key) ([]protocol.CallHierarchyIncomingCall, error) {
-	occs, err := find(ctx, s, a, nil, k)
+	occs, err := find(ctx, s, a, ownRefs(a, nil, k), k)
 	if err != nil {
 		return nil, err
 	}

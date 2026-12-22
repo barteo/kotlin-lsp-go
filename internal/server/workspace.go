@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 
+	"github.com/barteo/kotlin-lsp-go/internal/engine"
 	"github.com/barteo/kotlin-lsp-go/internal/features"
 	"github.com/barteo/kotlin-lsp-go/internal/jsonrpc"
 	"github.com/barteo/kotlin-lsp-go/internal/protocol"
@@ -13,6 +14,7 @@ import (
 // implementations, rename, the call and type hierarchies, and workspace
 // symbols.
 func (s *Server) workspace(ctx context.Context, req *jsonrpc.Request) (any, error) {
+	ctx = engine.OneLook(ctx)
 	switch req.Method {
 	case "workspace/symbol":
 		var p protocol.WorkspaceSymbolParams
@@ -33,7 +35,7 @@ func (s *Server) workspace(ctx context.Context, req *jsonrpc.Request) (any, erro
 		var a *features.Analysis
 		if k.Source() {
 			var err error
-			if a, err = s.eng.Analyze(ctx, k.Path); err != nil {
+			if a, err = s.eng.AnalyzeFile(ctx, k.Path); err != nil {
 				return nil, s.failed(ctx, req.Method, err)
 			}
 		}
@@ -64,7 +66,29 @@ func (s *Server) workspace(ctx context.Context, req *jsonrpc.Request) (any, erro
 	if err != nil {
 		return nil, err
 	}
-	a, err := s.analysisOf(ctx, f)
+	if req.Method != "textDocument/rename" && req.Method != "textDocument/prepareRename" {
+		p.Position = s.snap(f, p.Position)
+	}
+	if req.Method == "textDocument/references" || req.Method == "textDocument/implementation" {
+		refs, src, k, ok, err := s.refsAt(ctx, f, p.Position)
+		if err != nil {
+			return nil, s.failed(ctx, req.Method, err)
+		}
+		if ok {
+			var locs []protocol.Location
+			if req.Method == "textDocument/references" {
+				locs, err = features.ReferencesTo(ctx, s.eng, src, refs, k, p.Context.IncludeDeclaration)
+			} else {
+				locs, err = features.ImplementationsOf(ctx, s.eng, src, k)
+			}
+			return locs, s.failed(ctx, req.Method, err)
+		}
+	}
+	analysis := s.factsOf
+	if req.Method == "textDocument/rename" {
+		analysis = s.analysisOf
+	}
+	a, err := analysis(ctx, f)
 	if err != nil {
 		return nil, s.failed(ctx, req.Method, err)
 	}

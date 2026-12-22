@@ -26,7 +26,8 @@ type document struct {
 	modTime time.Time // of a document read from disk
 	size    int64
 
-	parsed *features.File // of text, parsed on first use
+	parsed  *features.File // of text, parsed on first use
+	parsing sync.Mutex     // held while parsing, without docStore.mu
 }
 
 // docStore holds the documents.
@@ -35,6 +36,18 @@ type docStore struct {
 
 	mu   sync.Mutex
 	docs map[protocol.DocumentURI]*document
+
+	uris sync.Map // path → its pathURI: the engine asks for the same files again and again
+}
+
+// uriOf returns the key of the file at path, as canonicalURI does.
+func (s *docStore) uriOf(path string) protocol.DocumentURI {
+	if u, ok := s.uris.Load(path); ok {
+		return u.(protocol.DocumentURI)
+	}
+	u := canonicalURI(pathURI(path))
+	s.uris.Store(path, u)
+	return u
 }
 
 func newDocStore(enc string) *docStore {
@@ -137,7 +150,11 @@ func (s *docStore) isOpen(uri protocol.DocumentURI) bool {
 // disk). A document the client hasn't opened is read from disk, again if
 // the file changed since it was last read.
 func (s *docStore) file(uri protocol.DocumentURI) (*features.File, int32, error) {
-	key := canonicalURI(uri)
+	return s.keyed(uri, canonicalURI(uri))
+}
+
+// keyed is file for a URI whose canonical form is key.
+func (s *docStore) keyed(uri, key protocol.DocumentURI) (*features.File, int32, error) {
 	s.mu.Lock()
 	d := s.docs[key]
 	s.mu.Unlock()
@@ -147,18 +164,42 @@ func (s *docStore) file(uri protocol.DocumentURI) (*features.File, int32, error)
 			return nil, 0, err
 		}
 	}
+	f, v := s.parse(d)
+	return f, v, nil
+}
+
+// parse returns the parse of d's text and its version. Documents are
+// parsed at the same time; one is parsed once.
+func (s *docStore) parse(d *document) (*features.File, int32) {
+	s.mu.Lock()
+	f, v := d.parsed, d.version
+	s.mu.Unlock()
+	if f != nil {
+		return f, v
+	}
+	d.parsing.Lock()
+	defer d.parsing.Unlock()
+	s.mu.Lock()
+	f, v = d.parsed, d.version
+	text := d.text
+	s.mu.Unlock()
+	if f != nil {
+		return f, v
+	}
+	f = features.NewFile(d.uri, d.path, text, s.enc)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if d.parsed == nil {
-		d.parsed = features.NewFile(d.uri, d.path, d.text, s.enc)
+	if d.version == v && d.text == text {
+		d.parsed = f // else edited meanwhile
 	}
-	return d.parsed, d.version, nil
+	return f, v
 }
 
 // File returns the parsed file at path, for the engine: the client's
 // text if it opened the file, else the file on disk.
 func (s *docStore) File(path string) (*features.File, error) {
-	f, _, err := s.file(pathURI(path))
+	key := s.uriOf(path)
+	f, _, err := s.keyed(key, key)
 	return f, err
 }
 
@@ -166,14 +207,13 @@ func (s *docStore) File(path string) (*features.File, error) {
 // the client's if it opened the file, else the file on disk, which is
 // kept but not parsed; with its parse if there is one.
 func (s *docStore) Text(path string) (engine.Text, bool) {
-	uri := pathURI(path)
-	key := canonicalURI(uri)
+	key := s.uriOf(path)
 	s.mu.Lock()
 	d := s.docs[key]
 	s.mu.Unlock()
 	if d == nil || !d.open {
 		var err error
-		if d, err = s.load(uri, key, d); err != nil {
+		if d, err = s.load(key, key, d); err != nil {
 			return engine.Text{}, false
 		}
 	}
@@ -185,9 +225,10 @@ func (s *docStore) Text(path string) (engine.Text, bool) {
 // OpenText returns the text of the document at path if the client
 // opened it, for the engine's searches.
 func (s *docStore) OpenText(path string) (string, bool) {
+	key := s.uriOf(path)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if d := s.docs[pathURI(path)]; d != nil && d.open {
+	if d := s.docs[key]; d != nil && d.open {
 		return d.text, true
 	}
 	return "", false
@@ -211,9 +252,14 @@ func (s *docStore) openDocs() []protocol.DocumentURI {
 // its parse, and concurrent reads of an unchanged file return one
 // document.
 func (s *docStore) load(uri, key protocol.DocumentURI, old *document) (*document, error) {
-	path, err := uriPath(key)
-	if err != nil {
-		return nil, err
+	var path string
+	if old != nil {
+		path = old.path
+	} else {
+		var err error
+		if path, err = uriPath(key); err != nil {
+			return nil, err
+		}
 	}
 	fi, err := os.Stat(path)
 	if err != nil {

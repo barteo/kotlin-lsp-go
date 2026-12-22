@@ -25,6 +25,9 @@ type File struct {
 
 	namesOnce sync.Once
 	names     *Names
+
+	declsOnce sync.Once
+	declTab   *declTable
 }
 
 // NewFile parses text as the file at path, mapping positions in enc. It
