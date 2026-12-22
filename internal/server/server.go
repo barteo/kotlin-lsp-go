@@ -34,9 +34,8 @@ type Options struct {
 	CacheDir string
 	// NoImport never runs Gradle.
 	NoImport bool
-	// OneShot and OnSkipped are the engine's.
-	OneShot   bool
-	OnSkipped func(module string, err error)
+	// OneShot is the engine's.
+	OneShot bool
 	// KC is the kc binary that compiles what run lenses run; empty to
 	// look for it.
 	KC string
@@ -443,14 +442,13 @@ func (s *Server) initialize(p *protocol.InitializeParams) *protocol.InitializeRe
 	s.logf("initialize: %s, encoding %s, roots %v, pull diagnostics %v", client, enc, s.roots, s.pullDiagnostics)
 	s.state = running
 	s.eng = engine.New(engine.Options{
-		Files:     s.docs,
-		Logf:      s.logf,
-		CacheDir:  s.opts.CacheDir,
-		NoImport:  s.opts.NoImport,
-		Progress:  s.progress,
-		OnModel:   s.modelChanged,
-		OnSkipped: s.opts.OnSkipped,
-		OneShot:   s.opts.OneShot,
+		Files:    s.docs,
+		Logf:     s.logf,
+		CacheDir: s.opts.CacheDir,
+		NoImport: s.opts.NoImport,
+		Progress: s.progress,
+		OnModel:  s.modelChanged,
+		OneShot:  s.opts.OneShot,
 	})
 	for _, r := range s.roots {
 		s.eng.AddRoot(r)

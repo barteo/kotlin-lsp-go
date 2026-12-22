@@ -29,6 +29,9 @@ type module struct {
 	// cross reports that some of deps are another workspace folder's.
 	cross bool
 
+	cpOnce sync.Once
+	cp     []string // classPath's
+
 	libMu  sync.Mutex
 	lib    *analysis.Library
 	sess   *analysis.Session // the library's, which analyses update
@@ -223,6 +226,14 @@ func (m *module) hasLibrary() bool {
 	return m.lib != nil
 }
 
+// libraryFailed reports whether the module's class path couldn't be
+// opened.
+func (m *module) libraryFailed() bool {
+	m.libMu.Lock()
+	defer m.libMu.Unlock()
+	return m.libErr != nil
+}
+
 // isDone reports whether done is closed.
 func isDone(done chan struct{}) bool {
 	select {
@@ -277,6 +288,27 @@ func (m *module) config() analysis.Config {
 			cfg.Compose = true
 		}
 	}
+	for _, e := range m.classPath() {
+		if !exists(e) {
+			continue
+		}
+		cfg.ClassPath = append(cfg.ClassPath, e)
+		if slices.Contains(pm.FriendPaths, e) {
+			cfg.FriendPaths = append(cfg.FriendPaths, e)
+		}
+	}
+	return cfg
+}
+
+// classPath returns the module's class path less the outputs of the
+// modules whose sources it is analyzed with, whether or not the entries
+// exist.
+func (m *module) classPath() []string {
+	m.cpOnce.Do(func() { m.cp = m.findClassPath() })
+	return m.cp
+}
+
+func (m *module) findClassPath() []string {
 	var builds, generated []string
 	for _, d := range m.deps {
 		if d.Output == "" {
@@ -297,21 +329,18 @@ func (m *module) config() analysis.Config {
 			}
 		}
 	}
-	for _, e := range pm.ClassPath {
-		if slices.ContainsFunc(builds, func(b string) bool { return within(e, b) }) || !exists(e) {
-			continue
-		}
-		cfg.ClassPath = append(cfg.ClassPath, e)
-		if slices.Contains(pm.FriendPaths, e) {
-			cfg.FriendPaths = append(cfg.FriendPaths, e)
+	var cp []string
+	for _, e := range m.pm.ClassPath {
+		if !slices.ContainsFunc(builds, func(b string) bool { return within(e, b) }) {
+			cp = append(cp, e)
 		}
 	}
 	for _, e := range generated {
-		if exists(e) && !slices.Contains(cfg.ClassPath, e) {
-			cfg.ClassPath = append(cfg.ClassPath, e)
+		if !slices.Contains(cp, e) {
+			cp = append(cp, e)
 		}
 	}
-	return cfg
+	return cp
 }
 
 // buildDir returns the build directory an output is in, as

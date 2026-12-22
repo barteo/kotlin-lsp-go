@@ -611,3 +611,66 @@ func classFile(name string, fields ...string) []byte {
 	u2(0) // attributes
 	return b
 }
+
+// TestCheckKept checks that an engine that isn't OneShot updates the
+// analysis of the last check, and finds the files Relist lets it see.
+func TestCheckKept(t *testing.T) {
+	needStdlib(t)
+	root, _ := filepath.EvalSymlinks(t.TempDir())
+	write(t, root, map[string]string{
+		"kcls.json": `{"modules": [{"name": "m", "roots": ["src"], "noJdk": true}]}`,
+		"src/A.kt":  "fun one() = 1\n",
+		"src/B.kt":  "val b: Int = one()\n",
+		"src/C.kt":  "class C\n",
+	})
+	e := newEngine(t, root)
+	b := filepath.Join(root, "src/B.kt")
+	check := func() (files, errors int) {
+		t.Helper()
+		paths := e.Sources()[0]
+		a, err := e.Check(context.Background(), paths)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(paths), len(features.Diagnostics(a, a.File(b)))
+	}
+	if files, errs := check(); files != 3 || errs != 0 {
+		t.Errorf("%d files, %d errors", files, errs)
+	}
+	write(t, root, map[string]string{"src/A.kt": "fun one() = \"1\"\n", "src/D.kt": "class D\n"})
+	if files, _ := check(); files != 3 {
+		t.Errorf("%d files before Relist, want 3", files)
+	}
+	e.Relist()
+	if files, errs := check(); files != 4 || errs != 1 {
+		t.Errorf("after an edit: %d files, %d errors, want 4 and 1", files, errs)
+	}
+	if st, _ := e.Stats(b); st.Incremental == 0 {
+		t.Errorf("no check was an update: %+v", st)
+	}
+}
+
+// TestClassPathKey checks that the key changes with what is on the class
+// path, in directories too, and only then.
+func TestClassPathKey(t *testing.T) {
+	root, _ := filepath.EvalSymlinks(t.TempDir())
+	write(t, root, map[string]string{
+		"kcls.json":       `{"modules": [{"name": "m", "roots": ["src"], "noJdk": true, "stdlib": false, "classPath": ["classes", "a.jar"]}]}`,
+		"src/A.kt":        "class A\n",
+		"classes/p/X.txt": "x",
+	})
+	e := newEngine(t, root)
+	last := e.ClassPathKey()
+	write(t, root, map[string]string{"src/B.kt": "class B\n"})
+	if k := e.ClassPathKey(); k != last {
+		t.Error("a source changed the key")
+	}
+	for _, p := range []string{"a.jar", "classes/p/X.txt", "classes/p/Y.txt"} {
+		write(t, root, map[string]string{p: "changed"})
+		k := e.ClassPathKey()
+		if k == last {
+			t.Errorf("%s didn't change the key", p)
+		}
+		last = k
+	}
+}

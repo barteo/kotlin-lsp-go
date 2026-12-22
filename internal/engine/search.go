@@ -123,7 +123,7 @@ func (e *Engine) Search(ctx context.Context, words []string, from string, visit 
 				a, err := c.m.analyzeFor(ctx, c.paths)
 				if err != nil {
 					if ctx.Err() == nil {
-						e.skipped(c.m, err)
+						e.skipped(ctx, c.m, err)
 					}
 				} else {
 					s = &Scope{Analysis: a}

@@ -17,14 +17,19 @@ import (
 //
 //	kcls [-stdio] [-listen addr] [-log file] [-version]
 //	kcls command [flags] [arguments]
+//	kcls daemon stop [-root directory]
 //
-// The commands answer one question and exit (Query). By default it serves one client on stdin and stdout. With -listen it
-// accepts clients on a TCP address (":9999", as kotlin-lsp listens) and
-// serves each in turn until it is interrupted. Logs go to stderr, or to
-// the -log file.
+// The commands answer one question and exit (Query); with -daemon, a
+// process that stays answers it (Daemon). By default it serves one client
+// on stdin and stdout. With -listen it accepts clients on a TCP address
+// (":9999", as kotlin-lsp listens) and serves each in turn until it is
+// interrupted. Logs go to stderr, or to the -log file.
 func Main(name string, args []string, version string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) > 0 && isQuery(args[0]) {
 		return Query(name, args[0], args[1:], version, stdout, stderr)
+	}
+	if len(args) > 0 && args[0] == "daemon" {
+		return Daemon(name, args[1:], version, stdout, stderr)
 	}
 	flags := flag.NewFlagSet(name, flag.ContinueOnError)
 	flags.SetOutput(stderr)

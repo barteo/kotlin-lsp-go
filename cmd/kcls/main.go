@@ -2,10 +2,12 @@
 //
 //	kcls [-stdio] [-listen addr] [-log file] [-version]
 //	kcls command [flags] [arguments]
+//	kcls daemon stop [-root directory]
 //
 // It speaks the Language Server Protocol on stdin and stdout, or on a TCP
 // address with -listen. With a command, as in kcls refs Cart.total, it
-// answers one question and exits. See docs/lsp.md.
+// answers one question and exits; with -daemon, a server that stays in
+// memory answers it. See docs/lsp.md.
 package main
 
 import (

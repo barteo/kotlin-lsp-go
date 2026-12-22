@@ -338,7 +338,7 @@ func (e *Engine) Refs(ctx context.Context, words []string, from string, visit fu
 			rs, err := c.m.refsOf(ctx, v, c.paths)
 			if err != nil {
 				if ctx.Err() == nil {
-					e.skipped(c.m, err)
+					e.skipped(ctx, c.m, err)
 				}
 				return
 			}

@@ -21,7 +21,9 @@ func ask(t *testing.T, args ...string) (code int, out, errOut string) {
 
 // TestQuery asks each command about a project of two modules, by name and
 // by place.
-func TestQuery(t *testing.T) {
+func TestQuery(t *testing.T) { hereAndDaemon(t, testQuery) }
+
+func testQuery(t *testing.T) {
 	if _, err := analysis.FindStdlib(); err != nil {
 		t.Skipf("no kotlin-stdlib.jar (set KOTLIN_HOME): %v", err)
 	}
@@ -138,7 +140,9 @@ app/Main.kt:6:26: fun tip() = Cart.empty().total(2)
 // TestQueryCheck checks that the diagnostics of a file asked about are
 // those it has when every file is checked, also where they depend on a
 // file it doesn't name.
-func TestQueryCheck(t *testing.T) {
+func TestQueryCheck(t *testing.T) { hereAndDaemon(t, testQueryCheck) }
+
+func testQueryCheck(t *testing.T) {
 	if _, err := analysis.FindStdlib(); err != nil {
 		t.Skipf("no kotlin-stdlib.jar (set KOTLIN_HOME): %v", err)
 	}
@@ -186,7 +190,9 @@ fun broken( {
 
 // TestQueryIncomplete checks that a query whose project can't be read, or
 // only in part, fails rather than answer as if there was nothing.
-func TestQueryIncomplete(t *testing.T) {
+func TestQueryIncomplete(t *testing.T) { hereAndDaemon(t, testQueryIncomplete) }
+
+func testQueryIncomplete(t *testing.T) {
 	if _, err := analysis.FindStdlib(); err != nil {
 		t.Skipf("no kotlin-stdlib.jar (set KOTLIN_HOME): %v", err)
 	}
