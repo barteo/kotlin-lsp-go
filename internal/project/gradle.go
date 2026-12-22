@@ -50,6 +50,9 @@ type gradleModule struct {
 	MultiPlatform bool     `json:"multiPlatform"`
 	OptIns        []string `json:"optIns"`
 	Plugins       []string `json:"plugins"`
+	// ProjectDependencies are the paths of the build's other projects on
+	// the class path's configuration, as ":core:model".
+	ProjectDependencies []string `json:"projectDependencies"`
 }
 
 // GradleOptions configure ImportGradle.
@@ -163,20 +166,34 @@ func lastLines(s string, n int) string {
 }
 
 // fromGradle turns the init script's model into a workspace: one module
-// per compile task, an Android module's debug variants only, test modules
-// after main ones.
+// per compile task, an Android module's first debug variant only (with
+// its tests and test fixtures), test modules after main ones. Flavors'
+// variants share most sources, and a module of each would analyze them
+// all once per flavor.
 func fromGradle(root string, gm *gradleModel) *Workspace {
 	w := &Workspace{Root: root, Source: "gradle", SourceJars: gm.SourceJars}
 	debug := map[string]bool{}
+	variant := map[string]string{}
 	for _, gmod := range gm.Modules {
-		if strings.Contains(strings.ToLower(gmod.Task), "debug") {
-			debug[gmod.Project] = true
+		if !strings.Contains(strings.ToLower(gmod.Task), "debug") {
+			continue
+		}
+		debug[gmod.Project] = true
+		set := sourceSetName(gmod.Task)
+		lower := strings.ToLower(set)
+		if len(gmod.Sources) > 0 && strings.HasSuffix(lower, "debug") && !strings.Contains(lower, "test") {
+			if v, ok := variant[gmod.Project]; !ok || set < v {
+				variant[gmod.Project] = set
+			}
 		}
 	}
 	type entry struct {
-		m    *Module
-		dir  string
-		test bool
+		m       *Module
+		project string
+		set     string
+		deps    []string
+		dir     string
+		test    bool
 	}
 	var entries []entry
 	for _, gmod := range gm.Modules {
@@ -187,6 +204,9 @@ func fromGradle(root string, gm *gradleModel) *Workspace {
 			continue
 		}
 		name := sourceSetName(gmod.Task)
+		if v, ok := variant[gmod.Project]; ok && !strings.HasPrefix(name, v) {
+			continue
+		}
 		m := &Module{
 			ID:            strings.TrimSuffix(gmod.Project, ":") + ":" + name,
 			ModuleName:    gmod.ModuleName,
@@ -206,7 +226,8 @@ func fromGradle(root string, gm *gradleModel) *Workspace {
 			m.ModuleName = name
 		}
 		m.Roots, m.Files = sourceRoots(gmod.Sources)
-		entries = append(entries, entry{m, gmod.ProjectDir, strings.Contains(strings.ToLower(name), "test")})
+		entries = append(entries, entry{m, gmod.Project, name, gmod.ProjectDependencies, gmod.ProjectDir,
+			strings.Contains(strings.ToLower(name), "test")})
 	}
 	slices.SortStableFunc(entries, func(a, b entry) int {
 		switch {
@@ -221,17 +242,49 @@ func fromGradle(root string, gm *gradleModel) *Workspace {
 		w.Modules = append(w.Modules, e.m)
 	}
 	w.linkModules()
-	// A jar or class directory in another project's build directory is
-	// that project's main module.
+	// Another project is one of its main modules: that of the same
+	// variant (demoDebug for demoDebug and demoDebugUnitTest), else its
+	// main one. A module uses the projects on its class path's
+	// configuration, also those whose jars didn't resolve, and those with
+	// a jar or class directory on its class path in their build directory.
+	match := func(set, other string) int {
+		switch {
+		case strings.HasPrefix(set, other):
+			return 2 + len(other)
+		case other == "main":
+			return 1
+		}
+		return 0
+	}
 	for _, e := range entries {
+		deps := slices.Clone(e.deps)
 		for _, cp := range e.m.ClassPath {
 			for _, o := range entries {
-				if o.m == e.m || o.test || o.dir == "" || o.dir == e.dir {
+				if o.dir != "" && o.dir != e.dir && !slices.Contains(deps, o.project) && within(cp, filepath.Join(o.dir, "build")) {
+					deps = append(deps, o.project)
+				}
+			}
+		}
+		// A friend path in its own build directory, as an Android test
+		// module's, is its project's main module.
+		for _, fp := range e.m.FriendPaths {
+			if e.dir != "" && !slices.Contains(deps, e.project) && within(fp, filepath.Join(e.dir, "build")) {
+				deps = append(deps, e.project)
+			}
+		}
+		for _, p := range deps {
+			var best *entry
+			for i := range entries {
+				o := &entries[i]
+				if o.project != p || o.m == e.m || o.test {
 					continue
 				}
-				if within(cp, filepath.Join(o.dir, "build")) && !slices.Contains(e.m.DependsOn, o.m.ID) {
-					e.m.DependsOn = append(e.m.DependsOn, o.m.ID)
+				if best == nil || match(e.set, o.set) > match(e.set, best.set) {
+					best = o
 				}
+			}
+			if best != nil && !slices.Contains(e.m.DependsOn, best.m.ID) {
+				e.m.DependsOn = append(e.m.DependsOn, best.m.ID)
 			}
 		}
 	}

@@ -6,7 +6,9 @@
 // Each KotlinCompile task (compileKotlin, compileTestKotlin, an Android module's
 // compile<Variant>Kotlin, a multiplatform module's compileKotlinJvm) is a module: its sources, Java
 // sources, class path, friend paths, module name, JDK, JVM target, explicit API mode, opt-ins and
-// compiler plugins, as tools/gradle/use-kc.init.gradle.kts reads them to compile with kc. With
+// compiler plugins, as tools/gradle/use-kc.init.gradle.kts reads them to compile with kc, and the
+// other projects it uses. What doesn't resolve without a build (a JVM module's jar an Android
+// module's class path transforms, KSP's generated sources) is left out and listed in errors. With
 // -Pkcls.sources=true (the default) the script also resolves the sources jars of each project's
 // compile class paths, for navigation into libraries.
 //
@@ -53,22 +55,101 @@ if (gradle.parent == null) {
   val registrars = listOf("CompilerPluginRegistrar", "ComponentRegistrar")
     .map { "META-INF/services/org.jetbrains.kotlin.compiler.plugin.$it" }
 
-  fun module(task: Task): Map<String, Any?> {
+  // The message of the innermost cause of a failure, which names what is missing.
+  fun rootMessage(e: Throwable): String {
+    var c = e
+    while (c.cause != null && c.cause !== c) c = c.cause!!
+    return (c.message ?: c.javaClass.name).lineSequence().first().take(300)
+  }
+
+  // The files of o, a file collection or anything Project.files takes, as far as they resolve:
+  // the parts that fail are left out and added to failed. Nothing is built, so a part fails when
+  // it needs an output that is not there yet: an Android module's class path transforms the jar
+  // of a JVM module it uses, which must exist, and KSP's generated sources can't be queried
+  // before KSP has run. The parts of a configurable file collection are tried one by one.
+  fun resolve(project: Project, o: Any?, tree: Boolean, failed: MutableList<Throwable>): List<File> {
+    if (o == null) return emptyList()
+    val all = runCatching { project.files(o).let { if (tree) it.asFileTree.files else it.files } }
+    all.getOrNull()?.let { return it.toList() }
+    val parts: Iterable<Any?> = when (o) {
+      is org.gradle.api.file.ConfigurableFileCollection -> o.from
+      is Collection<*> -> o
+      is Array<*> -> o.asList()
+      else -> {
+        failed += all.exceptionOrNull()!!
+        return emptyList()
+      }
+    }
+    return parts.flatMap { resolve(project, it, tree, failed) }
+  }
+
+  // The configuration a compile task's class path comes from: compileClasspath for main,
+  // <sourceSet>CompileClasspath for the others, as testCompileClasspath or
+  // demoDebugCompileClasspath.
+  fun classPathConfiguration(task: Task): org.gradle.api.artifacts.Configuration? {
+    var set = task.name.removePrefix("compile")
+    set = if (set.endsWith("Kotlin")) set.removeSuffix("Kotlin") else set.replaceFirst("Kotlin", "")
+    val name = if (set.isEmpty()) "compileClasspath" else set.replaceFirstChar { it.lowercase() } + "CompileClasspath"
+    return task.project.configurations.findByName(name)?.takeIf { it.isCanBeResolved }
+  }
+
+  // leftOut maps "<project>: sources" and "<project>: class path" to what failed to resolve.
+  fun module(task: Task, leftOut: MutableMap<String, MutableSet<String>>): Map<String, Any?> {
+    val project = task.project
     val m = linkedMapOf<String, Any?>(
-      "project" to task.project.path, "projectDir" to task.project.projectDir.path, "task" to task.name,
+      "project" to project.path, "projectDir" to project.projectDir.path, "task" to task.name,
     )
-    fun files(name: String) = runCatching {
-      (call(task, name) as org.gradle.api.file.FileCollection).asFileTree.files
-    }.getOrDefault(emptySet())
+    fun report(what: String, failed: List<Throwable>) =
+      failed.forEach { leftOut.getOrPut("${project.path}: $what") { linkedSetOf() } += rootMessage(it) }
     fun option(name: String) = runCatching {
       (call(call(task, "getCompilerOptions")!!, name) as org.gradle.api.provider.Provider<*>).orNull
     }.getOrNull()
-    m["sources"] = (files("getSources") + files("getJavaSources"))
+
+    // getSources filters getSourceFiles, whose parts are tried one by one if it fails as a whole.
+    val sourcesFailed = mutableListOf<Throwable>()
+    val kotlinSources = runCatching {
+      (call(task, "getSources") as org.gradle.api.file.FileCollection).asFileTree.files.toList()
+    }.getOrElse { e ->
+      val parts = runCatching { callPrefixed(task, "getSourceFiles") }.getOrNull()
+      if (parts != null) resolve(project, parts, true, sourcesFailed) else emptyList<File>().also { sourcesFailed += e }
+    }
+    val javaSources = resolve(project, runCatching { call(task, "getJavaSources") }.getOrNull(), true, sourcesFailed)
+    report("sources", sourcesFailed)
+    m["sources"] = (kotlinSources + javaSources)
       .filter { it.name.endsWith(".kt") || it.name.endsWith(".java") }
       .map { it.path }.distinct().sorted()
-    m["classPath"] = runCatching {
-      (call(task, "getLibraries") as org.gradle.api.file.FileCollection).files.map { it.path }
+
+    // The other projects on the class path, which kcls links by their sources, whether or not
+    // their jars resolve. Resolving the dependency graph needs no files.
+    val configuration = classPathConfiguration(task)
+    m["projectDependencies"] = runCatching {
+      val result = configuration!!.incoming.resolutionResult
+      result.allComponents.map { it.id }
+        .filter { it != result.root.id }
+        .filterIsInstance<org.gradle.api.artifacts.component.ProjectComponentIdentifier>()
+        .map { it.projectPath }.distinct()
     }.getOrDefault(emptyList())
+
+    val classPathFailed = mutableListOf<Throwable>()
+    var classPath = resolve(project, runCatching { call(task, "getLibraries") }.getOrNull(), false, classPathFailed)
+    if (classPathFailed.isNotEmpty() && configuration != null) {
+      // The configuration's artifacts fail together if one does: take those that resolve. An
+      // Android module compiles against their android-classes-jar form, as AGP asks for it.
+      val android = project.extensions.findByName("android") != null
+      runCatching {
+        val view = configuration.incoming.artifactView {
+          lenient(true)
+          if (android) attributes {
+            attribute(org.gradle.api.attributes.Attribute.of("artifactType", String::class.java), "android-classes-jar")
+          }
+        }.artifacts
+        classPath = classPath + view.artifactFiles.files
+        classPathFailed.clear()
+        classPathFailed += view.failures
+      }
+    }
+    report("class path", classPathFailed)
+    m["classPath"] = classPath.map { it.path }.distinct()
     m["friendPaths"] = runCatching {
       (call(task, "getFriendPaths") as org.gradle.api.file.FileCollection).files.map { it.path }
     }.getOrDefault(emptyList())
@@ -143,15 +224,21 @@ if (gradle.parent == null) {
     val out = property("kcls.out") ?: throw GradleException("kclsModel: no -Dkcls.out or -Pkcls.out")
     val modules = mutableListOf<Map<String, Any?>>()
     val errors = mutableListOf<String>()
+    val leftOut = linkedMapOf<String, MutableSet<String>>()
     val jars = sortedMapOf<String, String>()
     for (project in rootProject.allprojects) {
       val compiles = runCatching { project.tasks.matching { isKotlinCompile(it) }.toList() }
         .onFailure { errors += "${project.path}: ${it.message}" }
         .getOrDefault(emptyList())
       for (task in compiles) {
-        runCatching { modules += module(task) }.onFailure { errors += "${task.path}: ${it.message}" }
+        runCatching { modules += module(task, leftOut) }.onFailure { errors += "${task.path}: ${it.message}" }
       }
       if (compiles.isNotEmpty() && property("kcls.sources") != "false") sourceJars(project, jars)
+    }
+    // A project's variants fail alike: name two failures of each project.
+    for ((what, failures) in leftOut) {
+      val more = if (failures.size > 2) " (and ${failures.size - 2} more)" else ""
+      errors += "$what: left out ${failures.take(2).joinToString("; ")}$more"
     }
     File(out).writeText(json(mapOf(
       "gradleVersion" to gradle.gradleVersion,
