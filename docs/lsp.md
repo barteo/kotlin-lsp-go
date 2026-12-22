@@ -455,17 +455,17 @@ before compact facts and before incremental updates.
 
 [bench/agent](../bench/agent/main.go) asks what a coding agent does:
 where a name is declared, who refers to it, what implements it. It times
-kcls against `rg` and `grep` for the same names. On
-[woocommerce-android](https://github.com/woocommerce/woocommerce-android),
-warm, it answers in 7 to 15 ms at the median, where `rg` takes 26 ms. The
-warm-up takes 38 s; until it is done, the first question about a symbol
-takes 0.15 s and the first for references about 4.5 s.
-[bench/results/agent.md](../bench/results/agent.md) has the numbers, and
-what kcls's references leave out of `rg`'s hits. `go run ./bench/claude`
-runs Claude Code on the same project with and without the plugin.
+kcls against `rg` and `grep` for the same names, on a generated module of
+1000 files or on any project (`-root`), whose build it lets kcls import
+first. On the generated module, warm, kcls answers in 1 to 3 ms at the
+median, where `rg` takes 8 ms. The warm-up takes 16 s; until it is done,
+the first question for references takes about 3.4 s.
+[bench/results/agent.md](../bench/results/agent.md) has the numbers.
+[bench/claude](../bench/claude/main.go) compares Claude Code with and
+without the plugin on questions about a project that you give it.
 
 ```sh
-go run ./bench/agent -root ~/woocommerce-android
+go run ./bench/agent
 ```
 
 ## Design

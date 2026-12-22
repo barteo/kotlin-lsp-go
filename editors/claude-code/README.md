@@ -40,7 +40,7 @@ and caches the model.
 
 When it starts, kcls works out in the background who refers to what in
 every module, in memory; it writes no index to disk. From then on it
-answers sooner than `rg` searches a large project
+usually answers sooner than `rg` searches the project
 ([numbers](../../bench/results/agent.md)). Until then, the first search for a
 symbol takes a fraction of a second, and the first for references a few
 seconds.

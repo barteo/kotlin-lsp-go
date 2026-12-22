@@ -1,32 +1,35 @@
 // Command claude compares Claude Code with and without the kcls plugin on
-// questions about woocommerce-android:
+// questions about a Kotlin project:
 //
-//	go run ./bench/claude -root dir [-runs 3] [-model name] [-only 1,4]
+//	go run ./bench/claude -root dir -questions file.json [-runs 3] [-model name] [-only 1,4]
 //
 // Each question asks for a list of files, so that an answer can be
 // checked: its score is the F1 of the files it names, 1 if they are
-// exactly the right ones. The prompts are the same in both arms and don't
-// mention kcls. A run is a new Claude Code session in the workspace, which
-// may read and search but not edit; user settings aren't loaded, so that
-// an installed kcls plugin isn't in both arms. For each arm the command
-// prints the medians of time, turns, tokens and cost, and how often the
-// LSP tool and a text search were used.
+// exactly the right ones. The questions file has them with their answers,
+// the names of files under the root:
+//
+//	[{"ask": "Which files call the function total of the class Cart?",
+//	  "files": ["Checkout.kt", "CartTest.kt"]}]
+//
+// The prompts are the same in both arms and don't mention kcls. A run is a
+// new Claude Code session in the workspace, which may read and search but
+// not edit; user settings aren't loaded, so that an installed kcls plugin
+// isn't in both arms. For each arm the command prints the medians of time,
+// turns, tokens and cost, and how often the LSP tool and a text search
+// were used.
 //
 // It uses the claude command as you are signed in to it, and so your
-// usage: 48 sessions by default. Claude Code doesn't offer the LSP tool in
-// its cloud sessions, so run this on your own machine. Before the first
-// session it starts kcls once and waits for its import of the build, which
-// it caches.
+// usage: two sessions for each question and run. Claude Code doesn't offer
+// the LSP tool in its cloud sessions, so run this on your own machine.
+// Before the first session it waits until kcls has imported the build.
 package main
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -36,19 +39,25 @@ import (
 	"strings"
 	"time"
 
-	"github.com/barteo/kotlin-lsp-go/internal/jsonrpc"
-	"github.com/barteo/kotlin-lsp-go/internal/protocol"
+	"github.com/barteo/kotlin-lsp-go/bench/internal/model"
 )
 
 var (
-	root  = flag.String("root", "", "a checkout of woocommerce-android")
-	runs  = flag.Int("runs", 3, "sessions for each question and arm")
-	model = flag.String("model", "", "the model to use (default: Claude Code's)")
-	only  = flag.String("only", "", "ask only these questions, by number, separated by commas")
-	out   = flag.String("out", "", "keep each session's transcript in this directory")
+	root = flag.String("root", "", "the project the questions are about")
+	file = flag.String("questions", "", "the JSON file with the questions")
+	runs = flag.Int("runs", 3, "sessions for each question and arm")
+	llm  = flag.String("model", "", "the model to use (default: Claude Code's)")
+	only = flag.String("only", "", "ask only these questions, by number, separated by commas")
+	out  = flag.String("out", "", "keep each session's transcript in this directory")
 )
 
 const instruction = " Answer from the code as it is now. Change nothing. End with a list of the file names only (like Foo.kt), one per line, after a line that says FILES:"
+
+// question has a known answer, the names of files.
+type question struct {
+	Ask   string   `json:"ask"`
+	Files []string `json:"files"`
+}
 
 func main() {
 	flag.Parse()
@@ -70,8 +79,16 @@ type session struct {
 }
 
 func run() error {
-	if *root == "" {
-		return fmt.Errorf("-root is required")
+	if *root == "" || *file == "" {
+		return fmt.Errorf("-root and -questions are required")
+	}
+	b, err := os.ReadFile(*file)
+	if err != nil {
+		return err
+	}
+	var questions []question
+	if err := json.Unmarshal(b, &questions); err != nil {
+		return fmt.Errorf("%s: %w", *file, err)
 	}
 	dir, err := filepath.Abs(*root)
 	if err != nil {
@@ -85,9 +102,12 @@ func run() error {
 		return fmt.Errorf("run it in kotlin-lsp-go's root: %w", err)
 	}
 	for _, q := range questions {
-		for _, f := range q.want {
+		if q.Ask == "" || len(q.Files) == 0 {
+			return fmt.Errorf("%s: a question needs ask and files", *file)
+		}
+		for _, f := range q.Files {
 			if !exists(dir, f) {
-				return fmt.Errorf("%s has no %s: the answers are those of woocommerce-android %s", dir, f, commit)
+				return fmt.Errorf("%s has no %s, an answer of %s", dir, f, *file)
 			}
 		}
 	}
@@ -100,7 +120,7 @@ func run() error {
 	if out, err := exec.Command("go", "build", "-o", bin, "./cmd/kcls").CombinedOutput(); err != nil {
 		return fmt.Errorf("building kcls: %v\n%s", err, out)
 	}
-	if err := importBuild(bin, dir); err != nil {
+	if err := model.Wait(bin, dir, ""); err != nil {
 		return err
 	}
 	if *out != "" {
@@ -141,7 +161,7 @@ func run() error {
 	}
 	fmt.Println()
 	for i, q := range questions {
-		fmt.Printf("%d. %s\n", i+1, q.ask)
+		fmt.Printf("%d. %s\n", i+1, q.Ask)
 	}
 	return nil
 }
@@ -174,12 +194,12 @@ func row(question, arm string, ss []session) {
 
 // ask runs a session.
 func ask(dir, path, plugin string, kcls bool, q question) (*session, error) {
-	args := []string{"-p", q.ask + instruction, "--output-format", "stream-json", "--verbose", "--no-session-persistence",
+	args := []string{"-p", q.Ask + instruction, "--output-format", "stream-json", "--verbose", "--no-session-persistence",
 		"--setting-sources", "project", "--strict-mcp-config",
 		"--allowedTools", "Read,Grep,Glob,LSP,Bash(rg *),Bash(grep *),Bash(find *),Bash(ls *),Bash(cat *),Bash(head *),Bash(sed -n *),Bash(wc *),Bash(sort *),Bash(git grep *)",
 		"--disallowedTools", "Edit,Write,NotebookEdit,WebFetch,WebSearch"}
-	if *model != "" {
-		args = append(args, "--model", *model)
+	if *llm != "" {
+		args = append(args, "--model", *llm)
 	}
 	if kcls {
 		args = append(args, "--plugin-dir", plugin)
@@ -196,14 +216,10 @@ func ask(dir, path, plugin string, kcls bool, q question) (*session, error) {
 	if err != nil {
 		return s, fmt.Errorf("claude: %v\n%s", err, stderr.Bytes())
 	}
-	return s, s.read(b, q.want)
+	return s, s.read(b, q.Files)
 }
 
 var (
-	// modelLine is what kcls logs when it has the build's model; the
-	// folder's is one to use during the import.
-	modelLine = regexp.MustCompile(`engine: (imported .*|.*: (gradle|maven|kcls\.json) model, )`)
-
 	searches = regexp.MustCompile(`\b(rg|grep|ag|ack)\b`)
 	fileName = regexp.MustCompile(`\b\w+\.(kt|java)\b`)
 )
@@ -296,55 +312,4 @@ func exists(dir, name string) bool {
 		return nil
 	})
 	return found
-}
-
-// importBuild starts kcls on dir and waits until it has the build's model,
-// which it imports the first time and caches. A session is too short for
-// that.
-func importBuild(bin, dir string) error {
-	fmt.Fprintln(os.Stderr, "waiting for kcls to import the build; the first time runs Gradle")
-	cmd := exec.Command(bin)
-	stdin, _ := cmd.StdinPipe()
-	stdout, _ := cmd.StdoutPipe()
-	stderr, _ := cmd.StderrPipe()
-	if err := cmd.Start(); err != nil {
-		return err
-	}
-	defer cmd.Wait()
-	defer cmd.Process.Kill()
-	ctx, stop := context.WithTimeout(context.Background(), 30*time.Minute)
-	defer stop()
-	conn := jsonrpc.NewConn(stdout, stdin, func(context.Context, *jsonrpc.Conn, *jsonrpc.Request) (any, error) { return nil, nil }, nil)
-	go conn.Run(ctx)
-	uri := protocol.DocumentURI("file://" + dir)
-	var res json.RawMessage
-	if err := conn.Call(ctx, "initialize", map[string]any{"rootUri": uri, "capabilities": map[string]any{}}, &res); err != nil {
-		return err
-	}
-	if err := conn.Notify("initialized", map[string]any{}); err != nil {
-		return err
-	}
-	model := make(chan error, 1)
-	go func() {
-		for sc := bufio.NewScanner(stderr); sc.Scan(); {
-			switch l := sc.Text(); {
-			case strings.Contains(l, "engine: import of "):
-				model <- fmt.Errorf("%s", l)
-			case modelLine.MatchString(l):
-				fmt.Fprintln(os.Stderr, l)
-				model <- nil
-			default:
-				continue
-			}
-			io.Copy(io.Discard, stderr)
-			return
-		}
-		model <- fmt.Errorf("kcls ended before it had the model")
-	}()
-	select {
-	case err := <-model:
-		return err
-	case <-ctx.Done():
-		return ctx.Err()
-	}
 }

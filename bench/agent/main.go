@@ -1,37 +1,46 @@
 // Command agent measures kcls as a coding agent uses it, against grep:
 //
-//	go run ./bench/agent -root dir [-kcls bin] [-names a,b,...] [-v]
+//	go run ./bench/agent [-kcls bin] [-root dir | -gen n] [-names a,b,...] [-v]
 //
-// An agent has a name and asks where it is declared, who refers to it and
-// what implements it. For each name the command times rg and grep over the
-// workspace's Kotlin and Java files, and kcls's workspace/symbol,
-// references, definition (from a reference) and implementation, over
-// stdio as Claude Code's LSP tool asks them: it opens a file before the
-// first question about it, leaves it open, and doesn't watch files.
+// It measures a module bench/gen writes, or any workspace. An agent has a
+// name and asks where it is declared, who refers to it and what implements
+// it. For each name the command times rg and grep over the workspace's
+// Kotlin and Java files, and kcls's workspace/symbol, references,
+// definition (from a reference) and implementation, over stdio as Claude
+// Code's LSP tool asks them: it opens a file before the first question
+// about it, leaves it open, and doesn't watch files.
 //
 // It measures a new server's first answer to each question, a session's
 // first pass over the names, a second pass, whose answers the first
 // warmed, and references right after an edit of the declaration's file:
-// of a new function in it, and of the declaration itself. The names' declarations are found by parsing the workspace here,
-// before the server starts, so finding them costs the server nothing.
+// of a new function in it, and of the declaration itself. The names'
+// declarations are found by parsing the workspace here, before the server
+// starts, so finding them costs the server nothing. The import of a Gradle
+// or Maven build isn't measured either: it is waited for and cached.
 package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
+	"hash/crc32"
 	"io/fs"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/barteo/kotlin-lsp-go/bench/internal/model"
 	"github.com/barteo/kotlin-lsp-go/internal/features"
 	"github.com/barteo/kotlin-lsp-go/internal/jsonrpc"
 	"github.com/barteo/kotlin-lsp-go/internal/protocol"
@@ -39,8 +48,9 @@ import (
 
 var (
 	kclsBin = flag.String("kcls", "", "the kcls binary (default: built from this repository)")
-	root    = flag.String("root", "", "the workspace to measure")
-	names   = flag.String("names", wooNames, "the names to ask about, separated by commas; the first is the new server's")
+	root    = flag.String("root", "", "the workspace to measure (default: a module bench/gen writes)")
+	gen     = flag.Int("gen", 1000, "the number of files of the generated module")
+	names   = flag.String("names", "", "the names to ask about, separated by commas; the first is the new server's (default: 32 the workspace declares, common to rare)")
 	cold    = flag.Int("cold", 3, "new servers to start for each first question")
 	logFile = flag.String("log", "", "write the session's server log to this file")
 	verbose = flag.Bool("v", false, "print each name's times")
@@ -48,14 +58,6 @@ var (
 	edits   = flag.Int("edits", 3, "names to ask about after an edit")
 	settle  = flag.Duration("settle", 0, "wait this long after the session starts before its first question, as an agent that reads the task first")
 )
-
-// wooNames are names of woocommerce-android: rare and common classes, an
-// interface, members, top-level functions and Java classes.
-const wooNames = "OrderDetailRepository,OrderDetailViewModel,SelectedSite,WCOrderStore,MultiLiveEvent,ResourceProvider," +
-	"BaseUnitTest,ScopedViewModel,OrderDetailFragment,ProductDetailViewModel,CustomAmountCard,fetchOrderById,triggerEvent," +
-	"AnalyticsTracker,CurrencyFormatter,SiteModel,AccountAction,WooError,WooResult,getOrderById,NetworkStatus," +
-	"formatCurrency,WCProductModel,ProductType,CouponRepository,CardReaderManager,AppPrefsWrapper,WooPosHomeViewModel," +
-	"PaymentsFlowTracker,OrderStatusTag,DateUtils,fetchProducts"
 
 func main() {
 	flag.Parse()
@@ -72,9 +74,11 @@ type decl struct {
 	pos protocol.Position
 }
 
-// declarations finds the first declaration of each name in the
-// workspace's Kotlin files.
-func declarations(dir string, want []string) map[string]decl {
+// nNames is how many names pick picks.
+const nNames = 32
+
+// sources parses the Kotlin files under dir, in the order of their paths.
+func sources(dir string) []*features.File {
 	var paths []string
 	filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -88,19 +92,78 @@ func declarations(dir string, want []string) map[string]decl {
 		}
 		return nil
 	})
-	out := map[string]decl{}
-	for _, p := range paths {
-		b, err := os.ReadFile(p)
-		if err != nil || !slices.ContainsFunc(want, func(n string) bool { return bytes.Contains(b, []byte(n)) }) {
-			continue
-		}
-		f := features.NewFile(protocol.DocumentURI("file://"+p), p, string(b), protocol.UTF16)
+	files := make([]*features.File, len(paths))
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, runtime.NumCPU())
+	for i, p := range paths {
+		wg.Go(func() {
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			if b, err := os.ReadFile(p); err == nil {
+				files[i] = features.NewFile(protocol.DocumentURI("file://"+p), p, string(b), protocol.UTF16)
+			}
+		})
+	}
+	wg.Wait()
+	return slices.DeleteFunc(files, func(f *features.File) bool { return f == nil })
+}
+
+// declarations returns the first declaration of each name in files, and
+// in how many files each is a word.
+func declarations(files []*features.File) (decls map[string]decl, in map[string]int) {
+	decls, in = map[string]decl{}, map[string]int{}
+	for _, f := range files {
 		for _, s := range features.WorkspaceSymbols(f) {
 			name := s.Name[strings.LastIndexByte(s.Name, '.')+1:]
-			if _, ok := out[name]; !ok && slices.Contains(want, name) {
-				out[name] = decl{f.URI, s.Location.Range.Start}
+			if _, ok := decls[name]; !ok && s.Kind != protocol.SymbolConstructor && word.MatchString(name) {
+				decls[name] = decl{f.URI, s.Location.Range.Start}
 			}
 		}
+	}
+	for _, f := range files {
+		for _, w := range f.Names().Words {
+			if _, ok := decls[w]; ok {
+				in[w]++
+			}
+		}
+	}
+	return decls, in
+}
+
+var word = regexp.MustCompile(`^\w{4,}$`)
+
+// pick picks names to ask about: from those in the most files to those in
+// two, evenly on a logarithmic scale of their ranks. The first is one from
+// the middle.
+func pick(decls map[string]decl, in map[string]int) []string {
+	var all []string
+	for n := range decls {
+		if in[n] > 1 {
+			all = append(all, n)
+		}
+	}
+	// Ties in no telling order, or they would be names that look alike.
+	order := map[string]uint32{}
+	for _, n := range all {
+		order[n] = crc32.ChecksumIEEE([]byte(n))
+	}
+	slices.SortFunc(all, func(a, b string) int {
+		return cmp.Or(in[b]-in[a], cmp.Compare(order[a], order[b]), strings.Compare(a, b))
+	})
+	if len(all) == 0 {
+		return nil
+	}
+	var out []string
+	for i := range nNames {
+		at := int(math.Pow(float64(len(all)), float64(i)/(nNames-1))) - 1
+		for ; at < len(all) && slices.Contains(out, all[at]); at++ {
+		}
+		if at < len(all) {
+			out = append(out, all[at])
+		}
+	}
+	if len(out) > 0 {
+		out[0], out[len(out)/2] = out[len(out)/2], out[0]
 	}
 	return out
 }
@@ -222,13 +285,6 @@ func (s *stat) String() string {
 }
 
 func run() error {
-	if *root == "" {
-		return fmt.Errorf("-root is required")
-	}
-	dir, err := filepath.Abs(*root)
-	if err != nil {
-		return err
-	}
 	tmp, err := os.MkdirTemp("", "bench-agent")
 	if err != nil {
 		return err
@@ -241,9 +297,32 @@ func run() error {
 			return fmt.Errorf("building kcls: %v\n%s", err, out)
 		}
 	}
+	dir := *root
+	if dir == "" {
+		dir = filepath.Join(tmp, "generated")
+		if out, err := exec.Command("go", "run", "github.com/barteo/kotlin-compiler-go/bench/gen", "-n", strconv.Itoa(*gen), "-o", dir).CombinedOutput(); err != nil {
+			return fmt.Errorf("generating sources: %v\n%s", err, out)
+		}
+	}
+	dir, err = filepath.Abs(dir)
+	if err != nil {
+		return err
+	}
 	cache := filepath.Join(tmp, "cache")
-	want := strings.Split(*names, ",")
-	decls := declarations(dir, want)
+	if err := model.Wait(bin, dir, cache); err != nil {
+		return err
+	}
+	files := sources(dir)
+	nFiles := len(files)
+	decls, in := declarations(files)
+	files = nil // they take memory the server needs
+	var want []string
+	if *names != "" {
+		want = strings.Split(*names, ",")
+	} else if want = pick(decls, in); len(want) == 0 {
+		return fmt.Errorf("no names to ask about in %s", dir)
+	}
+	runtime.GC()
 	first := want[0]
 	if _, ok := decls[first]; !ok {
 		return fmt.Errorf("%s isn't declared in a Kotlin file of %s", first, dir)
@@ -337,7 +416,7 @@ func run() error {
 					refs[n] = len(locs)
 					for _, l := range locs {
 						if l.URI != at.uri && !onImport(l) {
-							uses[n] = decl{l.URI, l.Range.Start}
+							uses[n] = decl{uri: l.URI, pos: l.Range.Start}
 							break
 						}
 					}
@@ -363,15 +442,15 @@ func run() error {
 				continue
 			}
 			b, err := os.ReadFile(strings.TrimPrefix(string(at.uri), "file://"))
-			text := string(b)
-			if err != nil || !strings.Contains(text, "\nclass "+name) {
+			text, line := string(b), topLevel(string(b), name)
+			if err != nil || line == "" {
 				continue
 			}
 			n++
 			pos := at
 			changed := text + "\nprivate fun benchAgent() = 1\n"
 			if i == 1 {
-				changed = strings.Replace(text, "\nclass "+name, "\npublic class "+name, 1)
+				changed = strings.Replace(text, line, "\npublic "+line[1:], 1)
 				pos.pos.Character += uint32(len("public "))
 			}
 			s.open(at.uri)
@@ -390,7 +469,7 @@ func run() error {
 		}
 	}
 
-	fmt.Printf("kcls against text search on %s: %d names; %s/%s, %d CPUs. Times are p50 / p95.\n\n", filepath.Base(dir), len(want), runtime.GOOS, runtime.GOARCH, runtime.NumCPU())
+	fmt.Printf("kcls against text search on %s: %d Kotlin files, %d names; %s/%s, %d CPUs. Times are p50 / p95.\n\n", filepath.Base(dir), nFiles, len(want), runtime.GOOS, runtime.GOARCH, runtime.NumCPU())
 	fmt.Println("| question | new server's first answer | first pass | second pass |")
 	fmt.Println("|---|---|---|---|")
 	for _, tool := range []string{"rg", "grep"} {
@@ -419,6 +498,13 @@ func run() error {
 		fmt.Printf("| %s | %d | %s | %d |\n", n, hits[n], r, syms[n])
 	}
 	return nil
+}
+
+// topLevel returns the start of the line that declares name in text, with
+// the line break before it, if it is a class or function at top level
+// without modifiers; else "".
+func topLevel(text, name string) string {
+	return regexp.MustCompile(`\n(class|fun) ` + regexp.QuoteMeta(name) + `\b`).FindString(text)
 }
 
 // onImport reports whether a location is on an import directive.
