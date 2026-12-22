@@ -69,11 +69,8 @@ if (gradle.parent == null) {
   // not such a provider.
   fun directoryEntries(project: Project, o: Any): List<File>? {
     if (o !is org.gradle.api.provider.Provider<*>) return null
-    var c: Class<*>? = o.javaClass
-    var from: Any? = null
-    while (c != null && from == null) {
-      from = runCatching { c.getDeclaredField("provider").apply { isAccessible = true }.get(o) }.getOrNull()
-      c = c.superclass
+    val from = generateSequence<Class<*>>(o.javaClass) { it.superclass }.firstNotNullOfOrNull { c ->
+      runCatching { c.getDeclaredField("provider").apply { isAccessible = true }.get(o) }.getOrNull()
     }
     val entries = runCatching { (from as org.gradle.api.provider.Provider<*>).get() as List<*> }.getOrNull()
     if (entries.isNullOrEmpty()) return null
