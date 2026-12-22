@@ -68,6 +68,13 @@ the project's `CLAUDE.md`:
   before the build.
 ```
 
+In a large project, also set `KCLS_DAEMON=1` in the environment's
+variables. The first command then starts
+[a server that stays in memory](../../docs/lsp.md#the-daemon), and the next
+ones take a fraction of a second instead of seconds. It takes memory, up to
+3.5 GB for 400,000 lines, and lasts as long as the session's container, or
+until 30 minutes pass without a command.
+
 ## If it doesn't start
 
 If Claude Code can't start the server, `/plugin` shows

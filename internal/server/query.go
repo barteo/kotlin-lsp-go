@@ -21,6 +21,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/barteo/kotlin-compiler-go/analysis"
+	"github.com/barteo/kotlin-lsp-go/internal/engine"
 	"github.com/barteo/kotlin-lsp-go/internal/features"
 	"github.com/barteo/kotlin-lsp-go/internal/jsonrpc"
 	"github.com/barteo/kotlin-lsp-go/internal/project"
@@ -66,12 +67,15 @@ func queryUsage(w io.Writer, name string) {
 	for _, q := range queries() {
 		fmt.Fprintf(w, "  %-38s %s\n", name+" "+q.name+" "+q.args, q.help)
 	}
-	fmt.Fprint(w, `
+	fmt.Fprintf(w, `
 A target is a name, qualified as far as it takes to tell it from others
 (total, Cart.total, shop.Cart.total), or a place: file:line:column,
 file:line:name for a name on that line, or file:line for what the line
 declares. Answers are path:line:column: text, one per line.
-`)
+
+With -daemon, or `+daemonEnv+`=1, a server that stays in memory answers, and
+the next answers take less time. %[1]s daemon stop stops it.
+`, name)
 }
 
 // Exit codes of a query, as grep's.
@@ -85,9 +89,11 @@ const (
 // the exit code: 0 with an answer, 1 without one, 2 if it failed. check
 // exits with 1 if there are errors.
 //
-// It analyzes what the question needs in this process. If a Gradle or
-// Maven build's model isn't cached, it first imports it, as the server
-// does. What it can't look at, it says on stderr.
+// It analyzes what the question needs in this process, or, with -daemon,
+// asks the project's daemon (askDaemon), which keeps its analysis for the
+// next question. If a Gradle or Maven build's model isn't cached, it
+// first imports it, as the server does. What it can't look at, it says on
+// stderr.
 func Query(name, cmd string, args []string, version string, stdout, stderr io.Writer) int {
 	def, _ := findQuery(cmd)
 	flags := flag.NewFlagSet(name+" "+cmd, flag.ContinueOnError)
@@ -95,10 +101,16 @@ func Query(name, cmd string, args []string, version string, stdout, stderr io.Wr
 	root := flags.String("root", "", "the project's `directory` (default: found from the working directory, or the target's file)")
 	noImport := flags.Bool("no-import", false, "don't run Gradle or Maven if the project's model isn't cached")
 	reimport := flags.Bool("reimport", false, "import the build again, as after a download failed")
-	logFile := flags.String("log", "", "write logs to `file`")
-	q := &asker{stdout: stdout, stderr: stderr, name: name, skipped: map[string]bool{}}
+	logFile := flags.String("log", "", "write logs to `file`; doesn't use the daemon")
+	daemon, err := daemonDefault()
+	if err != nil {
+		fmt.Fprintf(stderr, "%s: %v\n", name, err)
+		return exitFailed
+	}
+	flags.BoolVar(&daemon, "daemon", daemon, "ask a server that stays in memory for the next question, and start it if needed;\nthe default if "+daemonEnv+"=1")
+	qu := question{Name: name, Cmd: cmd}
 	if cmd == "check" {
-		flags.BoolVar(&q.noWarn, "nowarn", false, "report errors only")
+		flags.BoolVar(&qu.NoWarn, "nowarn", false, "report errors only")
 	}
 	flags.Usage = func() {
 		fmt.Fprintf(stderr, "usage: %s %s [flags] %s\n\n%s\n\n", name, cmd, def.args, def.help)
@@ -133,7 +145,26 @@ func Query(name, cmd string, args []string, version string, stdout, stderr io.Wr
 		return exitFailed
 	}
 
-	opts := Options{Version: version, NoImport: *noImport, OneShot: true, OnSkipped: q.skip}
+	qu.Args, qu.NoImport = rest, *noImport
+	if qu.Cwd, err = os.Getwd(); err != nil {
+		return fail(err)
+	}
+	// The engine doesn't follow links to the root, and compares paths.
+	if qu.Cwd, err = filepath.EvalSymlinks(qu.Cwd); err != nil {
+		return fail(err)
+	}
+	if qu.Root, err = qu.findRoot(*root); err != nil {
+		return fail(err)
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if daemon && *logFile == "" && !*reimport {
+		if code, ok := askDaemon(ctx, qu, version, stdout, stderr); ok {
+			return code
+		}
+	}
+
+	opts := Options{Version: version, NoImport: *noImport, OneShot: true}
 	if *logFile != "" {
 		f, err := os.OpenFile(*logFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 		if err != nil {
@@ -142,16 +173,40 @@ func Query(name, cmd string, args []string, version string, stdout, stderr io.Wr
 		defer f.Close()
 		opts.Logf = log.New(f, "kcls: ", log.LstdFlags|log.Lmicroseconds).Printf
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	if err := q.open(ctx, *root, rest, *reimport, opts); err != nil {
+	s, err := openHere(ctx, qu, *reimport, opts, stderr)
+	if err != nil {
 		return fail(err)
 	}
-	defer q.s.eng.Close()
-	ok, err := def.run(q, ctx, rest)
+	defer s.eng.Close()
+	return qu.answer(ctx, s, stdout, stderr)
+}
+
+// question is what a command asks: its flags and arguments, and where.
+// It goes to the daemon as it is.
+type question struct {
+	Name     string // the program's, for messages
+	Cmd      string
+	Args     []string
+	Cwd      string // the working directory, which paths are relative to, without links
+	Root     string // the project's directory, without links
+	NoImport bool
+	NoWarn   bool
+}
+
+// answer prints the server's answer and returns the exit code.
+func (qu question) answer(ctx context.Context, s *Server, stdout, stderr io.Writer) int {
+	q := &asker{s: s, stdout: stdout, stderr: stderr, name: qu.Name, cwd: qu.Cwd, noWarn: qu.NoWarn, skipped: map[string]bool{}}
+	def, ok := findQuery(qu.Cmd)
+	if !ok {
+		fmt.Fprintf(stderr, "%s: no command %s\n", qu.Name, qu.Cmd)
+		return exitFailed
+	}
+	q.notes(qu.Root)
+	ok, err := def.run(q, engine.WithSkipped(ctx, q.skip), qu.Args)
 	switch {
 	case err != nil:
-		return fail(err)
+		fmt.Fprintf(stderr, "%s: %v\n", qu.Name, err)
+		return exitFailed
 	case len(q.skipped) > 0:
 		return exitFailed // incomplete; skip said so
 	case ok:
@@ -160,7 +215,7 @@ func Query(name, cmd string, args []string, version string, stdout, stderr io.Wr
 	return exitNone
 }
 
-// asker asks a server of its own.
+// asker asks a server, for one question.
 type asker struct {
 	s              *Server
 	name           string
@@ -181,58 +236,73 @@ func (q *asker) skip(module string, err error) {
 	}
 }
 
-// open starts a server of the project at root, or, if root is empty, of
-// the one that has the file the arguments name, or the working directory.
-func (q *asker) open(ctx context.Context, root string, args []string, reimport bool, opts Options) error {
-	cwd, err := os.Getwd()
-	if err != nil {
-		return err
-	}
-	// The engine doesn't follow links to the root, and compares paths.
-	if q.cwd, err = filepath.EvalSymlinks(cwd); err != nil {
-		return err
-	}
+// findRoot returns the directory of the project at root, or, if root is
+// empty, of the one that has the file the arguments name, or the working
+// directory.
+func (qu question) findRoot(root string) (string, error) {
 	if root == "" {
-		from := q.cwd
-		if len(args) > 0 {
-			path := args[0]
+		from := qu.Cwd
+		if len(qu.Args) > 0 {
+			path := qu.Args[0]
 			if m := placeRE.FindStringSubmatch(path); m != nil {
 				path = m[1]
 			}
-			if p, err := q.path(path); err == nil {
+			if p, err := realPath(qu.Cwd, path); err == nil {
 				from = p
 			}
 		}
-		root = project.FindRoot(from)
-	} else if root, err = q.path(root); err != nil {
-		return err
+		return project.FindRoot(from), nil
+	}
+	root, err := realPath(qu.Cwd, root)
+	if err != nil {
+		return "", err
 	}
 	if fi, err := os.Stat(root); err != nil {
-		return err
+		return "", err
 	} else if !fi.IsDir() {
-		return fmt.Errorf("%s is not a directory", root)
+		return "", fmt.Errorf("%s is not a directory", root)
 	}
+	return root, nil
+}
+
+// openProject starts a server of the project at root.
+func openProject(ctx context.Context, root string, opts Options) (*Server, error) {
 	if project.Detect(root) == project.ConfigFile {
 		if _, err := project.LoadConfig(root); err != nil {
-			return err
+			return nil, err
 		}
 	}
-
-	q.s = newServer(ctx, strings.NewReader(""), io.Discard, opts)
+	s := newServer(ctx, strings.NewReader(""), io.Discard, opts)
 	uri := pathURI(root)
 	snap := json.RawMessage(`{"snapToDeclaration": true}`)
-	q.s.initialize(&protocol.InitializeParams{RootURI: &uri, InitializationOptions: snap})
-	if reimport && !q.s.eng.Busy() {
-		q.s.eng.Reimport()
+	s.initialize(&protocol.InitializeParams{RootURI: &uri, InitializationOptions: snap})
+	return s, nil
+}
+
+// openHere starts a server for one question in this process, and imports
+// the project's build if it has to.
+func openHere(ctx context.Context, qu question, reimport bool, opts Options, stderr io.Writer) (*Server, error) {
+	s, err := openProject(ctx, qu.Root, opts)
+	if err != nil {
+		return nil, err
 	}
-	if q.s.eng.Busy() {
-		fmt.Fprintf(q.stderr, "%s: importing the build of %s, once until its build files change\n", q.name, root)
+	if reimport && !s.eng.Busy() {
+		s.eng.Reimport()
 	}
-	if err := q.s.eng.Imported(ctx); err != nil {
-		q.s.eng.Close()
+	if s.eng.Busy() {
+		fmt.Fprintf(stderr, "%s: importing the build of %s, once until its build files change\n", qu.Name, qu.Root)
+	}
+	if err := s.eng.Imported(ctx); err != nil {
+		s.eng.Close()
 		msg, _, _ := strings.Cut(err.Error(), "\n\n* Try:") // Gradle's advice about its own flags
-		return fmt.Errorf("couldn't import the build of %s (-no-import does without it): %s", root, msg)
+		return nil, fmt.Errorf("couldn't import the build of %s (-no-import does without it): %s", qu.Root, msg)
 	}
+	return s, nil
+}
+
+// notes says on stderr what the server doesn't know of the project at
+// root.
+func (q *asker) notes(root string) {
 	if q.s.eng.Workspace(root).Source == "folder" {
 		if project.Detect(root) != "folder" {
 			fmt.Fprintf(q.stderr, "%s: the build of %s isn't imported, so its libraries are unknown\n", q.name, root)
@@ -241,13 +311,16 @@ func (q *asker) open(ctx context.Context, root string, args []string, reimport b
 			fmt.Fprintf(q.stderr, "%s: no Kotlin standard library, so its names are unknown: set KOTLIN_HOME\n", q.name)
 		}
 	}
-	return nil
 }
 
 // path returns the absolute path of a file that exists, without links.
-func (q *asker) path(p string) (string, error) {
+func (q *asker) path(p string) (string, error) { return realPath(q.cwd, p) }
+
+// realPath returns the absolute path of the file at p, relative to cwd,
+// without links. The file exists.
+func realPath(cwd, p string) (string, error) {
 	if !filepath.IsAbs(p) {
-		p = filepath.Join(q.cwd, p)
+		p = filepath.Join(cwd, p)
 	}
 	return filepath.EvalSymlinks(p)
 }

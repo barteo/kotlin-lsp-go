@@ -79,14 +79,51 @@ kcls check src/Main.kt            # errors and warnings; -nowarn: errors
   `-no-import` answers without it, not knowing the libraries. `-reimport`
   imports it again, as when a download failed and names of a library are
   unresolved.
-- Each command starts from the sources, in memory: it doesn't use a
-  running server. On the generated module of 1001 files (400,000 lines,
-  linux/amd64, 4 CPUs), `symbols` takes 0.04 to 1 s, `def`, `hover` and
-  `check` of a file 2 to 3 s, `refs` and `callers` 4 s, and `check` of
-  everything 17 s; with 21 files, 0.4 s at most.
+- Each command starts from the sources, in memory, unless it uses
+  [the daemon](#the-daemon). On the generated module of 1001 files
+  (400,000 lines, linux/amd64, 4 CPUs), `symbols` takes 0.04 to 1 s,
+  `def`, `hover` and `check` of a file 2 to 3 s, `refs` and `callers` 4 s,
+  and `check` of everything 17 s; with 21 files, 0.4 s at most.
 
 As in the server, references are those in Kotlin files: Java code,
 comments and strings take a text search.
+
+### The daemon
+
+With `-daemon`, or `KCLS_DAEMON=1` in the environment, a server that stays
+in memory answers the command, and the next ones take less time. It is off
+by default, as it takes memory: on the module of 1001 files, up to 3.5 GB.
+
+```sh
+export KCLS_DAEMON=1
+kcls refs Cart.total              # starts the project's daemon
+kcls check                        # asks it
+kcls check -daemon=false          # doesn't
+kcls daemon stop                  # stops it; -root names the project
+```
+
+| on the module of 1001 files | without | with the daemon, once warm |
+|---|---|---|
+| `refs`, `def`, `hover` | 2 to 4 s | 0.03 to 0.1 s |
+| `check` of everything, nothing changed | 15 to 17 s | 0.3 s |
+| `check` of everything, right after an edit | 15 to 17 s | 1.5 s |
+
+- **It starts** with the first command, which takes as long as without it,
+  and then analyzes the rest of the project in the background, here for
+  about 15 s. Each project has one daemon. It exits after 30 minutes
+  without a command.
+- **The answers** are those of a command without it. Before each one it
+  looks for new, changed and deleted sources, and it reads the project
+  again if its build files, `kcls.json` or class path changed. A command
+  from another build of kcls, or with another JDK, Kotlin or cache, starts
+  a new daemon in its place.
+- **A command answers itself** if the daemon can't, and says why on stderr.
+  It also does with `-log` or `-reimport`, and when the build has to be
+  imported: the daemon never runs Gradle or Maven.
+- **It listens** on a Unix socket in a directory that only the user can
+  enter, `$XDG_RUNTIME_DIR/kcls` or `kcls-<uid>` in the directory for
+  temporary files. Its log is next to it. There is no daemon on Windows.
+- **Editors** and the LSP tool have servers of their own, and don't use it.
 
 ## What works
 

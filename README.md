@@ -13,6 +13,7 @@ go install github.com/barteo/kotlin-lsp-go/cmd/kcls@latest
 kcls                  # LSP on stdin and stdout
 kcls -listen :9999    # LSP on TCP
 kcls refs Cart.total  # one answer, without a client
+kcls refs -daemon Cart.total  # the same, from a server that stays in memory
 ```
 
 - **VS Code:** the *Kotlin (kcls)* extension, from the VS Code
@@ -22,7 +23,8 @@ kcls refs Cart.total  # one answer, without a client
 - **Other editors:** run `kcls` as a stdio language server for `.kt` and
   `.kts` files.
 - **The command line:** `kcls refs`, `def`, `check` and others
-  [answer one question](docs/lsp.md#ask-from-the-command-line).
+  [answer one question](docs/lsp.md#ask-from-the-command-line), and
+  sooner with [a daemon](docs/lsp.md#the-daemon).
 
 [docs/lsp.md](docs/lsp.md) lists what it does, how projects are
 imported (Gradle, Maven, `kcls.json`), how fast it is, and what comes

@@ -401,6 +401,30 @@ func BuildKey(root string) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
+// ModelKey returns a hash of what Load reads the model of the workspace
+// at root from, which changes when the model may: its kcls.json, or its
+// build files and the model cached for them.
+func ModelKey(root, cacheDir string) string {
+	h := sha256.New()
+	source := Detect(root)
+	fmt.Fprintf(h, "%s\x00", source)
+	switch source {
+	case ConfigFile:
+		b, err := os.ReadFile(filepath.Join(root, ConfigFile))
+		fmt.Fprintf(h, "%v\x00", err)
+		h.Write(b)
+	case "gradle", "maven":
+		if cacheDir == "" {
+			cacheDir = CacheDir()
+		}
+		fmt.Fprintf(h, "%s\x00", BuildKey(root))
+		if fi, err := os.Stat(filepath.Join(workspaceCache(cacheDir, root), "model.json")); err == nil {
+			fmt.Fprintf(h, "%d\x00%d", fi.Size(), fi.ModTime().UnixNano())
+		}
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
 type cachedModel struct {
 	Key       string
 	Workspace *Workspace

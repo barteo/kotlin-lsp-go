@@ -11,9 +11,13 @@ package engine
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"github.com/barteo/kotlin-compiler-go/analysis"
+	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -50,9 +54,6 @@ type Options struct {
 	// OnModel is called when a workspace's model changes, as after an
 	// import, with the import's error if it failed.
 	OnModel func(root string, err error)
-	// OnSkipped is called when a search leaves out a module, because its
-	// analysis failed: the search's result lacks what is there.
-	OnSkipped func(module string, err error)
 	// OneShot does nothing in the background for later requests, for a
 	// process that answers one: no kept analysis is brought up to date or
 	// completed.
@@ -385,15 +386,8 @@ func (e *Engine) Changed(path string, created, deleted bool) {
 		return
 	}
 	e.refreshLater()
-	if !created && !deleted {
-		return
-	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	for _, r := range e.roots {
-		for _, m := range r.modules {
-			m.invalidateSources()
-		}
+	if created || deleted {
+		e.Relist()
 	}
 }
 
@@ -443,12 +437,83 @@ func (e *Engine) Sources() [][]string {
 	return out
 }
 
-// skipped reports that a search leaves out m.
-func (e *Engine) skipped(m *module, err error) {
+type skippedKey struct{}
+
+// WithSkipped returns a context for a request that calls fn when a search
+// leaves out a module, because its analysis failed: the search's result
+// lacks what is there. fn may be called by several goroutines at a time.
+func WithSkipped(ctx context.Context, fn func(module string, err error)) context.Context {
+	return context.WithValue(ctx, skippedKey{}, fn)
+}
+
+// skipped reports that the search of ctx leaves out m.
+func (e *Engine) skipped(ctx context.Context, m *module, err error) {
 	e.logf("engine: search in %s: %v", m.pm.ID, err)
-	if e.opts.OnSkipped != nil {
-		e.opts.OnSkipped(m.pm.ID, err)
+	if fn, ok := ctx.Value(skippedKey{}).(func(string, error)); ok {
+		fn(m.pm.ID, err)
 	}
+}
+
+// Relist makes the engine list the modules' source files again for the
+// next request, however old its lists are: a file created just before is
+// in them.
+func (e *Engine) Relist() {
+	for _, m := range e.usedModules() {
+		m.invalidateSources()
+	}
+}
+
+// usedModules returns the modules a request has used, single files' too.
+func (e *Engine) usedModules() []*module {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	var out []*module
+	for _, r := range e.roots {
+		out = slices.AppendSeq(out, maps.Values(r.modules))
+	}
+	return slices.AppendSeq(out, maps.Values(e.singles))
+}
+
+// Broken reports whether the class path of a module couldn't be opened,
+// which the engine doesn't try again.
+func (e *Engine) Broken() bool {
+	return slices.ContainsFunc(e.usedModules(), (*module).libraryFailed)
+}
+
+// ClassPathKey returns a hash of the names, sizes and modification times
+// of the files on the modules' class paths, which changes when a build
+// writes one of them. An open class path doesn't notice that.
+func (e *Engine) ClassPathKey() string {
+	h := sha256.New()
+	add := func(path string, fi os.FileInfo) {
+		fmt.Fprintf(h, "%s\x00%d\x00%d\x00", path, fi.Size(), fi.ModTime().UnixNano())
+	}
+	seen := map[string]bool{}
+	for _, m := range e.allModules() {
+		for _, p := range m.classPath() {
+			if seen[p] {
+				continue
+			}
+			seen[p] = true
+			fi, err := os.Stat(p)
+			switch {
+			case err != nil:
+			case !fi.IsDir():
+				add(p, fi)
+			default:
+				add(p, fi)
+				filepath.WalkDir(p, func(f string, d fs.DirEntry, err error) error {
+					if err == nil && !d.IsDir() {
+						if fi, err := d.Info(); err == nil {
+							add(f, fi)
+						}
+					}
+					return nil
+				})
+			}
+		}
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 // IsLibrarySource reports whether path is a library source the engine
@@ -474,8 +539,14 @@ func (e *Engine) Analyze(ctx context.Context, path string) (*features.Analysis, 
 
 // Check returns an analysis with the diagnostics of the files at paths,
 // Kotlin files of one module, for which it checks no other file unless
-// they are most of the module's. It isn't kept.
+// they are most of the module's.
+//
+// A OneShot engine doesn't keep it. Another keeps the module as a search
+// does (keepSearched), whose analysis is then completed in the
+// background: the next check updates that, which checks only what the
+// changes since affect.
 func (e *Engine) Check(ctx context.Context, paths []string) (*features.Analysis, error) {
+	defer e.foreground()()
 	m, err := e.module(ctx, paths[0])
 	if err != nil {
 		return nil, err
@@ -491,9 +562,19 @@ func (e *Engine) Check(ctx context.Context, paths []string) (*features.Analysis,
 			check[p] = true
 		}
 	}
-	a, err := m.run(ctx, files, own, nil, check, true)
-	m.release()
-	return a, err
+	if e.opts.OneShot {
+		a, err := m.run(ctx, files, own, nil, check, true)
+		m.release()
+		return a, err
+	}
+	defer func() {
+		e.keepSearched([]*module{m}, false)
+		e.refreshLater()
+	}()
+	if check == nil || m.hasLast() {
+		return m.analyze(ctx, paths[0])
+	}
+	return m.run(ctx, files, own, nil, check, true)
 }
 
 // analyzable returns an error if the file at path isn't analyzed.
