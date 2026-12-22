@@ -39,7 +39,11 @@ func names(f *File) *Names {
 	text := f.Mapper.Text()
 	n := &Names{Words: words(text, nil)}
 	if filepath.Ext(f.Snapshot.Path()) == ".java" {
-		n.Declares = javaDeclares(text)
+		for _, t := range javaTypes(text) {
+			n.Declares = append(n.Declares, t.name)
+		}
+		slices.Sort(n.Declares)
+		n.Declares = slices.Compact(n.Declares)
 		n.Signature = n.Words
 		return n
 	}
@@ -58,17 +62,7 @@ func names(f *File) *Names {
 	}
 	slices.Sort(n.Declares)
 	n.Declares = slices.Compact(n.Declares)
-	var skip []psi.Range
-	psi.WalkNodes(root, func(c psi.NodeRef) bool {
-		if c.IsLeaf() {
-			return false
-		}
-		if skippedBody(c) {
-			skip = append(skip, c.Range())
-			return false
-		}
-		return true
-	})
+	skip := skippedBodies(root)
 	if len(skip) == 0 {
 		n.Signature = n.Words
 	} else {
@@ -125,22 +119,6 @@ func words(text string, skip []psi.Range) []string {
 	}
 	slices.Sort(out)
 	return out
-}
-
-// javaDeclares returns the words after class, interface, enum and record
-// in Java text: the names of its classes, nested ones too, and some words
-// of its comments and strings, which only add files to a Reach.
-func javaDeclares(text string) []string {
-	ws := strings.FieldsFunc(text, func(r rune) bool { return !identRune(r) && r != '@' })
-	var out []string
-	for i := 0; i+1 < len(ws); i++ {
-		switch ws[i] {
-		case "class", "interface", "@interface", "enum", "record":
-			out = append(out, strings.TrimPrefix(ws[i+1], "@"))
-		}
-	}
-	slices.Sort(out)
-	return slices.Compact(out)
 }
 
 // skippedBody reports whether n is a block body that kc's check of other

@@ -175,6 +175,8 @@ func (t target) key(a *Analysis) Key {
 		return keyOf(a, t.sym, t.fact.Call)
 	case t.fact.Call != nil:
 		return callKey(t.fact.Call)
+	case t.class != "":
+		return classKey(a, t.class)
 	case t.fact.Type != nil && !t.fact.Type.Parameter && t.fact.Type.Name != "":
 		return classKey(a, t.fact.Type.Name)
 	}
@@ -204,117 +206,14 @@ func (o Occurrence) Range() protocol.Range { return o.File.Range(o.Node) }
 
 // Occurrences returns the occurrences of the declaration k in f, one of
 // a's files, in order: its declaration, references, a class's
-// constructor calls and type references, a parameter's named arguments,
-// and imports.
+// constructor calls, type references and uses as a qualifier, a
+// parameter's named arguments, and imports.
 func Occurrences(a *Analysis, f *File, k Key) []Occurrence {
 	af := a.File(f.Snapshot.Path())
 	if af == nil || !k.Valid() {
 		return nil
 	}
-	var out []Occurrence
-	add := func(n psi.NodeRef, kind int) { out = append(out, Occurrence{File: af, Node: n, Kind: kind}) }
-	// Cache the keys of the symbols seen: a file refers to few.
-	keys := map[uint32]Key{}
-	symKey := func(fa *analysis.Fact) Key {
-		if kk, ok := keys[fa.Symbol]; ok {
-			return kk
-		}
-		s, _ := a.Result.Symbol(fa.Symbol)
-		kk := keyOf(a, s, fa.Call)
-		keys[fa.Symbol] = kk
-		return kk
-	}
-	matches := func(kk Key) bool {
-		if kk.Path != "" || k.Path != "" {
-			return kk.Path == k.Path && kk.Offset == k.Offset
-		}
-		return kk.Lib == k.Lib
-	}
-	// The type references and references whose facts name k, from one
-	// pass over the file's facts, which Facts doesn't copy: the walk
-	// below would copy the fact of each reference it meets.
-	hits := map[psi.NodeID]bool{}
-	a.Result.Facts(af.Snapshot.ID(), func(fa *analysis.Fact) bool {
-		switch af.Snapshot.Node(fa.Element.Node).NumericKind() {
-		case psi.KindUSER_TYPE:
-			if k.Kind == "class" && k.FQ != "" && fa.Type != nil && fa.Type.Name == k.FQ {
-				hits[fa.Element.Node] = true
-			}
-		case psi.KindREFERENCE_EXPRESSION:
-			var kk Key
-			switch {
-			case fa.Symbol != 0:
-				kk = symKey(fa)
-			case fa.Call != nil:
-				kk = callKey(fa.Call)
-			default:
-				return true
-			}
-			// A class's secondary constructor's calls are the class's.
-			if matches(kk) || k.Kind == "class" && kk.Kind == "constructor" && kk.Class == k.Class && k.Class != "" {
-				hits[fa.Element.Node] = true
-			}
-		}
-		return true
-	})
-	psi.WalkNodes(af.Snapshot.RootNode(), func(n psi.NodeRef) bool {
-		if n.IsLeaf() {
-			return false
-		}
-		switch kind := n.NumericKind(); {
-		case kind == psi.KindIMPORT_DIRECTIVE:
-			if k.FQ != "" && n.Alias() == "" && !n.IsAllUnder() && n.Path() == k.FQ {
-				if last := lastImportName(n); last.Valid() {
-					add(last, OccurrenceImport)
-				}
-			}
-			return false
-		case kind == psi.KindPACKAGE_DIRECTIVE:
-			return false
-		case isDeclaration(n):
-			if k.Path == af.Snapshot.Path() && n.Range().Start == k.Offset && n.NumericKind() != psi.KindSECONDARY_CONSTRUCTOR &&
-				n.NumericKind() != psi.KindPRIMARY_CONSTRUCTOR {
-				if name := n.NameIdentifier(); name.Valid() {
-					add(name, OccurrenceDeclaration)
-				}
-			}
-		case kind == psi.KindENUM_ENTRY:
-			if k.Path == af.Snapshot.Path() && n.Range().Start == k.Offset {
-				if name := n.NameIdentifier(); name.Valid() {
-					add(name, OccurrenceDeclaration)
-				}
-			}
-		case kind == psi.KindUSER_TYPE:
-			if hits[n.ID()] {
-				if ref := n.ChildKind(psi.KindREFERENCE_EXPRESSION); ref.Valid() {
-					add(ref, OccurrenceRead)
-				}
-			}
-		case kind == psi.KindREFERENCE_EXPRESSION:
-			if n.Parent().NumericKind() == psi.KindVALUE_ARGUMENT_NAME {
-				if k.Owner >= 0 && n.Name() == k.Name && namedArgumentOf(a, af, n, k) {
-					add(n, OccurrenceNamedArgument)
-				}
-				return false
-			}
-			if hits[n.ID()] {
-				kind := OccurrenceRead
-				if isAssigned(n) {
-					kind = OccurrenceWrite
-				}
-				add(n, kind)
-			}
-		}
-		return true
-	})
-	return out
-}
-
-// namedArgumentOf reports whether the named argument ref names the
-// parameter k: whether its call's callee is the parameter's owner.
-func namedArgumentOf(a *Analysis, af *File, ref psi.NodeRef, k Key) bool {
-	df, dn, ok := argumentCallee(a, af, ref)
-	return ok && df.Snapshot.Path() == k.Path && dn.Range().Start == k.Owner
+	return NewRefs(a, af).Occurrences(NewQuery(a, k))
 }
 
 // argumentCallee returns the declaration, in the sources, of the callee

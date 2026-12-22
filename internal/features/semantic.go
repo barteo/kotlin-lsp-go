@@ -17,6 +17,7 @@ type target struct {
 	node   psi.NodeRef // the node whose fact it is
 	fact   analysis.Fact
 	sym    analysis.Symbol // zero if the fact has none
+	class  string          // the qualified name of the class a qualifier names (qualifierClass)
 	decl   bool            // the position is on a declaration's name
 }
 
@@ -37,6 +38,12 @@ func targetAt(a *Analysis, f *File, pos protocol.Position) (target, bool) {
 	if !leaf.Valid() {
 		return target{}, false
 	}
+	return targetOf(a, af, leaf)
+}
+
+// targetOf returns what the identifier or keyword leaf of af, one of a's
+// files, refers to.
+func targetOf(a *Analysis, af *File, leaf psi.NodeRef) (target, bool) {
 	t := target{f: af, origin: leaf}
 	fact := func(n psi.NodeRef) (analysis.Fact, bool) {
 		return a.Result.Fact(analysis.ElementID{Snapshot: af.Snapshot.ID(), Node: n.ID()})
@@ -69,6 +76,12 @@ func targetAt(a *Analysis, f *File, pos protocol.Position) (target, bool) {
 			return target{}, false
 		}
 		t.node, t.sym, t.decl = p, sym, true
+		return t, true
+	}
+	if fq := qualifierClass(a, af, leaf.Parent()); fq != "" {
+		// Its fact, if any, is of the companion object, which is no name.
+		t.origin, t.node, t.class = leaf.Parent(), leaf.Parent(), fq
+		t.sym, _ = a.Class(fq)
 		return t, true
 	}
 	for n, depth := leaf.Parent(), 0; n.Valid() && depth < 4; n, depth = n.Parent(), depth+1 {
@@ -147,6 +160,9 @@ func Definition(ctx context.Context, a *Analysis, f *File, pos protocol.Position
 	if t.sym.Kind == "local" || t.sym.Kind == "parameter" {
 		return nil
 	}
+	if t.sym.Kind == "" && t.class != "" {
+		return typeLinks(ctx, a, origin, analysis.Type{Name: t.class})
+	}
 	if t.sym.Kind == "" && t.fact.Call == nil && t.fact.Type != nil {
 		// A type reference: its class.
 		return typeLinks(ctx, a, origin, *t.fact.Type)
@@ -155,6 +171,22 @@ func Definition(ctx context.Context, a *Analysis, f *File, pos protocol.Position
 		return []protocol.LocationLink{libraryLink(origin, lt)}
 	}
 	return nil
+}
+
+// DefinitionOf returns where the declaration k of src's files, which the
+// name at pos in the file of r refers to, is declared; nil if k isn't one
+// in the sources.
+func DefinitionOf(src Sources, r *Refs, pos protocol.Position, k Key) []protocol.LocationLink {
+	if !k.Source() {
+		return nil
+	}
+	n := declNode(src, k)
+	off, err := r.File.Mapper.Offset(pos)
+	if !n.Valid() || err != nil {
+		return nil
+	}
+	origin := r.File.Range(identifierAt(r.File.Snapshot, off))
+	return []protocol.LocationLink{declLink(origin, src.File(k.Path), n)}
 }
 
 // TypeDefinition returns where the type of the expression or declaration

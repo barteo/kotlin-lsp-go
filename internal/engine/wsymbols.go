@@ -3,11 +3,13 @@ package engine
 import (
 	"archive/zip"
 	"context"
+	"maps"
 	"os"
 	"slices"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/barteo/kotlin-lsp-go/internal/features"
 	"github.com/barteo/kotlin-lsp-go/internal/protocol"
@@ -48,36 +50,144 @@ func newSymbolIndex() *symbolIndex {
 }
 
 // WorkspaceSymbols returns the declarations in the workspace's Kotlin
-// files, and the classes of its libraries that have sources, whose names
-// match query, best first.
+// files, the types in its Java files, and the classes of its libraries
+// that have sources, whose names match query, best first. If the query is
+// a whole name or starts one (enough), it leaves out the looser matches.
+// It looks in libraries only if no name is the query, and if one is and
+// the query has an upper-case letter, it leaves out the names that differ
+// in case: whoever writes that knows the name.
+//
+// Until the sources are parsed (Warm), it searches their text for the
+// query, as grep does, and parses only the files that have it, which
+// finds the same if that is enough.
 func (e *Engine) WorkspaceSymbols(ctx context.Context, query string) ([]protocol.SymbolInformation, error) {
+	defer e.foreground()()
 	mods := e.allModules()
+	cased := strings.ToLower(query) != query
+	e.viewMu.Lock()
+	parsed := e.view != nil
+	e.viewMu.Unlock()
 	var ms []features.Match
-	seen := map[string]bool{}
-	for _, m := range mods {
-		for _, p := range m.ownSources() {
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
-			if seen[p] || !strings.HasSuffix(p, ".kt") {
-				continue
-			}
-			seen[p] = true
-			for _, s := range e.fileSymbols(p) {
-				if s.Kind == protocol.SymbolConstructor {
-					continue
+	found := false
+	if !parsed && query != "" {
+		paths := e.sourcePaths(mods)
+		with := func(contains func(text, query string) bool) []*features.File {
+			files := make([]*features.File, len(paths))
+			each(len(paths), func(i int) {
+				if ctx.Err() != nil {
+					return
 				}
-				name := s.Name[strings.LastIndexByte(s.Name, '.')+1:] // less an extension's receiver
-				if score, ok := features.MatchScore(query, name); ok {
-					ms = append(ms, features.Match{Symbol: s, Score: score})
+				if t, ok := e.text(paths[i]); ok && contains(t.Text, query) {
+					files[i], _ = e.opts.Files.File(paths[i])
 				}
-			}
+			})
+			return files
+		}
+		if cased {
+			ms = e.matches(with(strings.Contains), query, features.PrefixScore)
+			found = exact(ms)
+		}
+		if !found {
+			ms = e.matches(with(containsFold), query, features.PrefixScore)
+			found = enough(ms, query)
 		}
 	}
-	if len(query) >= 2 {
-		ms = append(ms, e.librarySymbols(ctx, mods, query)...)
+	if !found {
+		v, err := e.look(ctx)
+		if err != nil {
+			return nil, err
+		}
+		files := slices.Collect(maps.Values(v.files))
+		if ms = e.matches(files, query, features.PrefixScore); !enough(ms, query) {
+			ms = e.matches(files, query, features.MatchScore)
+		}
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	switch {
+	case exact(ms) && cased:
+		ms = slices.DeleteFunc(ms, func(m features.Match) bool { return !strings.HasPrefix(simpleName(m.Symbol), query) })
+	case !exact(ms) && len(query) >= 2:
+		score := features.MatchScore
+		if enough(ms, query) {
+			score = features.PrefixScore
+		}
+		ms = append(ms, e.librarySymbols(ctx, mods, query, score)...)
 	}
 	return features.BestMatches(ms, symbolLimit), nil
+}
+
+// matches returns the declarations in files whose names score.
+func (e *Engine) matches(files []*features.File, query string, score func(query, name string) (int, bool)) []features.Match {
+	found := make([][]features.Match, len(files))
+	each(len(files), func(i int) {
+		if files[i] == nil {
+			return
+		}
+		for _, s := range e.fileSymbols(files[i]) {
+			if s.Kind == protocol.SymbolConstructor {
+				continue
+			}
+			if n, ok := score(query, simpleName(s)); ok {
+				found[i] = append(found[i], features.Match{Symbol: s, Score: n})
+			}
+		}
+	})
+	return slices.Concat(found...)
+}
+
+// enough reports whether ms, the names that start with query, leave no
+// need for looser matches: one is the query, or it is too long to be the
+// initials of another name.
+func enough(ms []features.Match, query string) bool {
+	return exact(ms) || len(ms) > 0 && len(query) >= 4
+}
+
+// simpleName returns a symbol's name less an extension's receiver.
+func simpleName(s protocol.SymbolInformation) string {
+	return s.Name[strings.LastIndexByte(s.Name, '.')+1:]
+}
+
+// exact reports whether a match's name is the query.
+func exact(ms []features.Match) bool {
+	return slices.ContainsFunc(ms, func(m features.Match) bool { return m.Score == features.ExactScore })
+}
+
+// containsFold reports whether s contains sub, ignoring the case of ASCII
+// letters.
+func containsFold(s, sub string) bool {
+	if sub == "" {
+		return true
+	}
+	first := strings.ToLower(sub[:1]) + strings.ToUpper(sub[:1])
+	if sub[0] >= utf8.RuneSelf {
+		return strings.Contains(strings.ToLower(s), strings.ToLower(sub))
+	}
+	for i := 0; ; i++ {
+		j := strings.IndexAny(s[i:], first)
+		if j < 0 || i+j+len(sub) > len(s) {
+			return false
+		}
+		if i += j; strings.EqualFold(s[i:i+len(sub)], sub) {
+			return true
+		}
+	}
+}
+
+// sourcePaths returns the paths of the modules' own sources.
+func (e *Engine) sourcePaths(mods []*module) []string {
+	srcs := make([][]string, len(mods))
+	each(len(mods), func(i int) { srcs[i] = mods[i].ownSources() })
+	seen := map[string]bool{}
+	var out []string
+	for _, p := range slices.Concat(srcs...) {
+		if !seen[p] {
+			seen[p] = true
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 // allModules returns the modules of every workspace folder.
@@ -98,13 +208,10 @@ func (e *Engine) allModules() []*module {
 	return out
 }
 
-// fileSymbols returns the declarations of the file at path, parsed again
-// only when it changed.
-func (e *Engine) fileSymbols(path string) []protocol.SymbolInformation {
-	f, err := e.opts.Files.File(path)
-	if err != nil {
-		return nil
-	}
+// fileSymbols returns the declarations of f, made again only when the
+// file changed.
+func (e *Engine) fileSymbols(f *features.File) []protocol.SymbolInformation {
+	path := f.Snapshot.Path()
 	ix := e.symbols
 	ix.mu.Lock()
 	c, ok := ix.files[path]
@@ -120,8 +227,10 @@ func (e *Engine) fileSymbols(path string) []protocol.SymbolInformation {
 }
 
 // librarySymbols returns the classes of the modules' libraries whose
-// simple names match query, located in their sources.
-func (e *Engine) librarySymbols(ctx context.Context, mods []*module, query string) []features.Match {
+// simple names score, located in their sources, but for those that only
+// have the query's letters somewhere: most queries are in some of the
+// thousands of names that way.
+func (e *Engine) librarySymbols(ctx context.Context, mods []*module, query string, score func(query, name string) (int, bool)) []features.Match {
 	type cand struct {
 		bin   string
 		score int
@@ -145,9 +254,9 @@ func (e *Engine) librarySymbols(ctx context.Context, mods []*module, query strin
 					continue
 				}
 				simple := bin[strings.LastIndexByte(bin, '/')+1:]
-				if score, ok := features.MatchScore(query, simple); ok {
+				if n, ok := score(query, simple); ok && n >= 200 {
 					seen[bin] = true
-					cands = append(cands, cand{bin, score - 50, m}) // sources first
+					cands = append(cands, cand{bin, n - 50, m}) // sources first
 				}
 			}
 		}

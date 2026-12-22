@@ -33,6 +33,17 @@ func (m oneModule) Search(ctx context.Context, words []string, from string, visi
 	return visit(sc)
 }
 
+func (m oneModule) Refs(ctx context.Context, words []string, from string, visit func(Sources, *Refs) error) error {
+	return m.Search(ctx, words, from, func(sc Scope) error {
+		for _, f := range sc.Files {
+			if err := visit(m.a, NewRefs(m.a, f)); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
 // TestWorkspaceGolden analyzes each testdata/workspace/<dir> as a module
 // and dumps, at each /*|*/, the references, implementations, rename, and
 // the type and call hierarchies, comparing the dump with
@@ -194,9 +205,9 @@ type countingSearcher struct {
 	searches [][]string
 }
 
-func (c *countingSearcher) Search(ctx context.Context, words []string, from string, visit func(Scope) error) error {
+func (c *countingSearcher) Refs(ctx context.Context, words []string, from string, visit func(Sources, *Refs) error) error {
 	c.searches = append(c.searches, words)
-	return c.Searcher.Search(ctx, words, from, visit)
+	return c.Searcher.Refs(ctx, words, from, visit)
 }
 
 // TestReferencesScope checks that the references, rename and

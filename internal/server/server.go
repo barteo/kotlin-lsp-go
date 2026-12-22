@@ -10,6 +10,7 @@ import (
 	"io"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/barteo/kotlin-lsp-go/internal/engine"
@@ -81,6 +82,8 @@ type Server struct {
 
 	// hints are the kcls.hints settings, under mu.
 	hints features.HintOptions
+	// snapToDeclaration: see snap.
+	snapToDeclaration atomic.Bool
 
 	docs *docStore
 
@@ -496,13 +499,13 @@ func (s *Server) initialize(p *protocol.InitializeParams) *protocol.InitializeRe
 	return res
 }
 
-// initialized registers for file events, if the client lets the server.
+// initialized starts reading the workspace, and registers for file
+// events, if the client lets the server.
 func (s *Server) initialized(ctx context.Context) {
+	s.eng.Warm()
 	if !s.watchFiles {
 		return
 	}
-	// The events keep the parses of the files on disk current.
-	s.eng.Warm()
 	go func() {
 		params := protocol.RegistrationParams{Registrations: []protocol.Registration{{
 			ID:     "kcls-watch",

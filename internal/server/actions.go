@@ -61,18 +61,23 @@ func (s *Server) actions(ctx context.Context, req *jsonrpc.Request) (any, error)
 	return nil, jsonrpc.ErrMethodNotFound
 }
 
-// configure applies the kcls settings in raw, {"hints": {...}}, to the
-// server, under s.mu, and reports whether they changed it.
+// configure applies the kcls settings in raw, {"hints": {...}} and
+// {"snapToDeclaration": bool}, to the server, under s.mu, and reports
+// whether they changed the hints.
 func (s *Server) configure(raw json.RawMessage) bool {
 	if len(raw) == 0 {
 		return false
 	}
 	var settings struct {
-		Hints json.RawMessage `json:"hints"`
+		Hints             json.RawMessage `json:"hints"`
+		SnapToDeclaration *bool           `json:"snapToDeclaration"`
 	}
 	if err := json.Unmarshal(raw, &settings); err != nil {
 		s.logf("settings: %v", err)
 		return false
+	}
+	if settings.SnapToDeclaration != nil {
+		s.snapToDeclaration.Store(*settings.SnapToDeclaration)
 	}
 	if len(settings.Hints) == 0 {
 		return false

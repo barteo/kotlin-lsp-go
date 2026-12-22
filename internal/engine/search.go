@@ -279,7 +279,8 @@ func (e *Engine) refreshLater() {
 }
 
 // refreshSearched brings the analyses of the kept modules up to date, one
-// at a time, until the next request.
+// at a time, and then the references of every module's files (fillRefs),
+// until the next request.
 func (e *Engine) refreshSearched() {
 	e.searchMu.Lock()
 	if e.ctx.Err() != nil {
@@ -291,6 +292,7 @@ func (e *Engine) refreshSearched() {
 	e.searchMu.Unlock()
 	defer stop()
 	e.analyzeKept(ctx, nil)
+	e.fillRefs(ctx)
 }
 
 // analyzeKept analyzes the kept modules for which want is true, all if
@@ -313,6 +315,7 @@ func (e *Engine) analyzeKept(ctx context.Context, want func(*module) bool) {
 		if p == "" {
 			continue
 		}
+		e.idle(ctx, time.Minute)
 		if _, err := m.analyze(ctx, p); err != nil && ctx.Err() == nil {
 			e.logf("engine: analysis of kept %s: %v", m.pm.ID, err)
 		}

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/barteo/kotlin-compiler-go/psi"
+	"github.com/barteo/kotlin-lsp-go/internal/engine"
 	"github.com/barteo/kotlin-lsp-go/internal/features"
 	"github.com/barteo/kotlin-lsp-go/internal/jsonrpc"
 	"github.com/barteo/kotlin-lsp-go/internal/protocol"
@@ -35,6 +36,39 @@ func (s *Server) analysisOf(ctx context.Context, f *features.File) (*features.An
 		return nil, nil
 	}
 	return s.eng.Analyze(ctx, path)
+}
+
+// factsOf returns an analysis that has the facts of the file f, but not
+// its warnings, or nil for a file the engine doesn't analyze. It is
+// sooner there than analysisOf's when the module has no current analysis.
+func (s *Server) factsOf(ctx context.Context, f *features.File) (*features.Analysis, error) {
+	path := f.Snapshot.Path()
+	if !strings.HasSuffix(path, ".kt") || s.eng.IsLibrarySource(path) {
+		return nil, nil
+	}
+	return s.eng.AnalyzeFile(ctx, path)
+}
+
+// refsAt returns the references of the file f, the files they are of and
+// the key of the declaration that the name at pos refers to; false if
+// only an analysis can tell what is there.
+func (s *Server) refsAt(ctx context.Context, f *features.File, pos protocol.Position) (*features.Refs, features.Sources, features.Key, bool, error) {
+	refs, src, err := s.eng.FileRefs(ctx, f.Snapshot.Path())
+	if err != nil || refs == nil {
+		return nil, nil, features.Key{}, false, err
+	}
+	k, ok := refs.KeyAt(src, pos)
+	return refs, src, k, ok, nil
+}
+
+// snap returns pos, or, if the client asked for it and pos is on no name,
+// that of the name declared on its line. An agent knows a line, from
+// workspace/symbol or a search, better than the column on it.
+func (s *Server) snap(f *features.File, pos protocol.Position) protocol.Position {
+	if s.snapToDeclaration.Load() {
+		return features.SnapToDeclaration(f, pos)
+	}
+	return pos
 }
 
 // diagnostics returns the syntax and semantic diagnostics of the
@@ -80,6 +114,8 @@ func (s *Server) publishDiagnostics(uri protocol.DocumentURI) {
 	}
 	ctx, cancel := context.WithTimeout(s.ctx, analysisTimeout)
 	defer cancel()
+	// An agent opens a file to ask about it: its question goes first.
+	s.eng.Idle(ctx, diagnosticsWait)
 	var version int32
 	diags, err := s.diagnostics(ctx, uri, &version)
 	if err != nil {
@@ -93,6 +129,10 @@ func (s *Server) publishDiagnostics(uri protocol.DocumentURI) {
 	}
 	s.publish(uri, &version, diags)
 }
+
+// diagnosticsWait bounds how long published diagnostics wait for the
+// requests under way.
+const diagnosticsWait = 5 * time.Second
 
 // tokensWait bounds how long semantic tokens wait for an analysis
 // before they fall back to the lexical ones; a client that can be asked
@@ -169,7 +209,20 @@ func (s *Server) semantic(ctx context.Context, method string, p protocol.TextDoc
 	if err != nil {
 		return nil, err
 	}
-	a, err := s.analysisOf(ctx, f)
+	ctx = engine.OneLook(ctx)
+	p.Position = s.snap(f, p.Position)
+	if method == "textDocument/definition" {
+		// Most need no analysis: the declaration is in the sources.
+		if refs, src, k, ok, err := s.refsAt(ctx, f, p.Position); err == nil && ok {
+			if links := features.DefinitionOf(src, refs, p.Position, k); links != nil {
+				if s.linkSupport {
+					return links, nil
+				}
+				return features.Locations(links), nil
+			}
+		}
+	}
+	a, err := s.factsOf(ctx, f)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()

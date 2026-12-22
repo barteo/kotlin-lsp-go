@@ -245,16 +245,24 @@ func classifyReference(n, ref psi.NodeRef) (typ, mods uint32, ok bool) {
 	return 0, 0, false
 }
 
-// lastImportName returns the last name of an import directive.
-func lastImportName(imp psi.NodeRef) psi.NodeRef {
-	var last psi.NodeRef
+// importNames returns the names of an import directive's path, in order.
+func importNames(imp psi.NodeRef) []psi.NodeRef {
+	var names []psi.NodeRef
 	psi.WalkNodes(imp, func(n psi.NodeRef) bool {
 		if n.NumericKind() == psi.KindREFERENCE_EXPRESSION {
-			last = n
+			names = append(names, n)
 		}
 		return true
 	})
-	return last
+	return names
+}
+
+// lastImportName returns the last name of an import directive.
+func lastImportName(imp psi.NodeRef) psi.NodeRef {
+	if names := importNames(imp); len(names) > 0 {
+		return names[len(names)-1]
+	}
+	return psi.NodeRef{}
 }
 
 // inAnnotation reports whether a user type names an annotation's class.

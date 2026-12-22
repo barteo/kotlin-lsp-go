@@ -1,6 +1,8 @@
 package server
 
 import (
+	"encoding/json"
+	"fmt"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -150,4 +152,30 @@ func TestWorkspace(t *testing.T) {
 		t.Errorf("semantic tokens: %v", toks.Data)
 	}
 	c.shutdown()
+}
+
+// TestSnapToDeclaration checks that a position on no name is one on its
+// line's declaration only for a client that asks for that.
+func TestSnapToDeclaration(t *testing.T) {
+	if _, err := analysis.FindStdlib(); err != nil {
+		t.Skipf("no kotlin-stdlib.jar (set KOTLIN_HOME): %v", err)
+	}
+	for _, snap := range []bool{false, true} {
+		root, _ := filepath.EvalSymlinks(t.TempDir())
+		text := "class Order {\n    fun total() = 1\n}\n\nfun use(o: Order) = o.total()\n"
+		writeFiles(t, root, map[string]string{"kcls.json": `{"modules": [{"name": "m", "roots": ["src"], "noJdk": true}]}`, "src/a.kt": text})
+		c := start(t)
+		uri := pathURI(filepath.Join(root, "src/a.kt"))
+		root2 := pathURI(root)
+		var res protocol.InitializeResult
+		c.must("initialize", protocol.InitializeParams{RootURI: &root2, InitializationOptions: json.RawMessage(fmt.Sprintf(`{"snapToDeclaration": %v}`, snap))}, &res)
+		c.notify("initialized", struct{}{})
+		for _, method := range []string{"textDocument/references", "textDocument/definition"} {
+			var locs []protocol.Location
+			c.must(method, protocol.ReferenceParams{TextDocumentPositionParams: position(uri, protocol.Position{Line: 1})}, &locs)
+			if len(locs) != 1 && snap || len(locs) != 0 && !snap {
+				t.Errorf("snap %v: %s at a line's start: %+v", snap, method, locs)
+			}
+		}
+	}
 }
