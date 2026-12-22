@@ -520,3 +520,94 @@ func TestSearchReleases(t *testing.T) {
 	}
 	search()
 }
+
+// TestDependencyGeneratedClasses checks that a module sees the classes
+// its dependency's build generates, as an Android library's R: they are
+// in a jar in the dependency's build directory, on the dependency's own
+// class path only, and its sources don't have them.
+func TestDependencyGeneratedClasses(t *testing.T) {
+	needStdlib(t)
+	root, _ := filepath.EvalSymlinks(t.TempDir())
+	write(t, root, map[string]string{
+		"kcls.json": `{"modules": [
+  {"name": "lib", "roots": ["lib/src"], "noJdk": true, "output": "lib/build/classes",
+   "classPath": ["lib/build/intermediates/R.jar"]},
+  {"name": "app", "roots": ["app/src"], "noJdk": true, "output": "app/build/classes", "dependsOn": ["lib"]}
+]}`,
+		"lib/src/L.kt": "package lib\n\nfun inLib(): Int = R.x\n",
+		"app/src/A.kt": "package app\n\nfun inApp(): Int = lib.R.x + lib.inLib()\n",
+	})
+	writeJar(t, filepath.Join(root, "lib/build/intermediates/R.jar"), map[string][]byte{
+		"lib/R.class": classFile("lib/R", "x"),
+	})
+	e := newEngine(t, root)
+	for _, p := range []string{"lib/src/L.kt", "app/src/A.kt"} {
+		a, err := e.Analyze(context.Background(), filepath.Join(root, p))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if d := features.Diagnostics(a, a.File(filepath.Join(root, p))); len(d) != 0 {
+			t.Errorf("%s: %+v", p, d)
+		}
+	}
+}
+
+func writeJar(t *testing.T, path string, files map[string][]byte) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	z := zip.NewWriter(f)
+	for name, b := range files {
+		w, _ := z.Create(name)
+		w.Write(b)
+	}
+	if err := z.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+}
+
+// classFile returns a Java class file of a public class with public
+// static int fields, as an R class's.
+func classFile(name string, fields ...string) []byte {
+	var pool [][]byte
+	utf8 := func(s string) int {
+		pool = append(pool, append([]byte{1, byte(len(s) >> 8), byte(len(s))}, s...))
+		return len(pool)
+	}
+	class := func(s string) int {
+		n := utf8(s)
+		pool = append(pool, []byte{7, byte(n >> 8), byte(n)})
+		return len(pool)
+	}
+	this, super, desc := class(name), class("java/lang/Object"), utf8("I")
+	var names []int
+	for _, f := range fields {
+		names = append(names, utf8(f))
+	}
+	b := []byte{0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 52}
+	u2 := func(v int) { b = append(b, byte(v>>8), byte(v)) }
+	u2(len(pool) + 1)
+	for _, e := range pool {
+		b = append(b, e...)
+	}
+	u2(0x0021) // ACC_PUBLIC | ACC_SUPER
+	u2(this)
+	u2(super)
+	u2(0) // interfaces
+	u2(len(names))
+	for _, n := range names {
+		u2(0x0009) // ACC_PUBLIC | ACC_STATIC
+		u2(n)
+		u2(desc)
+		u2(0)
+	}
+	u2(0) // methods
+	u2(0) // attributes
+	return b
+}

@@ -271,12 +271,23 @@ func (m *module) config() analysis.Config {
 			cfg.Compose = true
 		}
 	}
-	var builds []string
+	var builds, generated []string
 	for _, d := range m.deps {
-		if d.Output != "" {
-			builds = append(builds, d.Output)
-			if i := strings.Index(d.Output, string(filepath.Separator)+"build"+string(filepath.Separator)); i >= 0 {
-				builds = append(builds, d.Output[:i+len("/build")])
+		if d.Output == "" {
+			continue
+		}
+		builds = append(builds, d.Output)
+		dir := buildDir(d.Output)
+		if dir == "" {
+			continue
+		}
+		builds = append(builds, dir)
+		// The classes a dependency's build generates and compiles against,
+		// in its build directory, as an Android library's R, aren't in its
+		// sources: they are on its class path only.
+		for _, e := range d.ClassPath {
+			if within(e, dir) && !within(e, d.Output) && !slices.Contains(generated, e) {
+				generated = append(generated, e)
 			}
 		}
 	}
@@ -289,7 +300,22 @@ func (m *module) config() analysis.Config {
 			cfg.FriendPaths = append(cfg.FriendPaths, e)
 		}
 	}
+	for _, e := range generated {
+		if exists(e) && !slices.Contains(cfg.ClassPath, e) {
+			cfg.ClassPath = append(cfg.ClassPath, e)
+		}
+	}
 	return cfg
+}
+
+// buildDir returns the build directory an output is in, as
+// lib/build for lib/build/tmp/kotlin-classes/debug, or "".
+func buildDir(output string) string {
+	sep := string(filepath.Separator)
+	if i := strings.Index(output, sep+"build"+sep); i >= 0 {
+		return output[:i+len(sep+"build")]
+	}
+	return ""
 }
 
 // library opens the module's class path, unless it is open, and the
